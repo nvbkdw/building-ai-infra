@@ -24,6 +24,25 @@ GPU: massive parallel thread, optimized for throughput, not latency
 thread registers, low cost HW-level context swith, warp occupancy is key.
 GPU use large parallelism to high mem latency, increase overall throughput.
 
+Hardware characteristics
+(from https://tridao.me/publications/flash2/flash2.pdf)
+
+GPU performance characteristics. The GPU consists of compute elements (e.g., floating point arithmetic
+units) and a memory hierarchy. Most modern GPUs contain specialized units to accelerate matrix multiply in
+low-precision (e.g., Tensor Cores on Nvidia GPUs for FP16/BF16 matrix multiply). The memory hierarchy
+comprise of high bandwidth memory (HBM), and on-chip SRAM (aka shared memory). As an example, the
+A100 GPU has 40-80GB of high bandwidth memory (HBM) with bandwidth 1.5-2.0TB/s and 192KB of
+on-chip SRAM per each of 108 streaming multiprocessors with bandwidth estimated around 19TB/s [6, 7].
+As the L2 cache is not directly controllable by the programmer, we focus on the HBM and SRAM for the
+purpose of this discussion.
+
+Execution Model. GPUs have a massive number of threads to execute an operation (called a kernel).
+Threads are organized into thread blocks, which are scheduled to run on streaming multiprocessors (SMs).
+Within each thread blocks, threads are grouped into warps (a group of 32 threads). Threads within a warp
+can communicate by fast shuffle instructions or cooperate to perform matrix multiply. Warps within a thread
+block can communicate by reading from / writing to shared memory. Each kernel loads inputs from HBM to
+registers and SRAM, computes, then writes outputs to HBM.
+
 
 
 # Roofline Modeling
