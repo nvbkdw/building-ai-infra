@@ -23,6 +23,12 @@ h1, h2, h3, h4 {
     max-width: none;
 }
 
+/* Reserve the scrollbar gutter on every page so short pages (no scrollbar) and
+   long pages lay the header out at the same width. */
+html {
+    scrollbar-gutter: stable;
+}
+
 .logo a {
     font-size: 20px;
     font-weight: 700;
@@ -43,7 +49,7 @@ h1, h2, h3, h4 {
 
 #menu .active {
     color: var(--primary);
-    font-weight: 500;
+    font-weight: inherit;      /* same weight as other items so the menu never shifts between pages */
     border-bottom: 2px solid var(--accent);
 }
 
