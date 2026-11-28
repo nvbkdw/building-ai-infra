@@ -177,7 +177,7 @@ Training gets **slower** (148 ms steps instead of 128 ms), because the cache mov
 
 ## PyTorch DataLoader Anatomy
 
-The `torch.utils.data.DataLoader` is the on-host end of the pipeline: it turns sample indices into batches sitting in pinned host memory, ready to copy to the GPU. With the default `num_workers=0`, it fetches, decodes, and collates every batch inside the training loop itself, so the GPU waits for all of it. With `num_workers > 0`, it switches to a multiprocess design (`_MultiProcessingDataLoaderIter` in [`dataloader.py`](https://github.com/pytorch/pytorch/blob/main/torch/utils/data/dataloader.py)) in which dataset I/O, transforms, and collation run inside worker processes. The main process only dispatches indices and receives results; an optional pinning thread prepares host tensors for the copy; the training loop schedules the host-to-device copy and GPU work.
+The `torch.utils.data.DataLoader` is the on-host end of the pipeline: it turns sample indices into batches sitting in pinned host memory, ready to copy to the GPU. With the default `num_workers=0`, it fetches, decodes, and collates every batch inside the training loop itself, so the GPU waits for all of it. With `num_workers > 0`, it switches to a multiprocess design (`_MultiProcessingDataLoaderIter` in [`dataloader.py`](https://github.com/pytorch/pytorch/blob/main/torch/utils/data/dataloader.py) [1]) in which dataset I/O, transforms, and collation run inside worker processes. The main process only dispatches indices and receives results; an optional pinning thread prepares host tensors for the copy; the training loop schedules the host-to-device copy and GPU work.
 
 ```mermaid
 flowchart TB
@@ -234,7 +234,7 @@ Each DataLoader knob acts on one term of the performance model. `num_workers` an
 
 ### More workers: concurrency = throughput × latency
 
-The throughput ceiling assumes every resource is kept busy, and far tiers stay busy only with enough requests in flight. Little's law, $L = \lambda W$, says how many: in a steady system, the average number of items in progress $L$ equals their arrival rate $\lambda$ times the time $W$ each one spends in the system.
+The throughput ceiling assumes every resource is kept busy, and far tiers stay busy only with enough requests in flight. Little's law [2], $L = \lambda W$, says how many: in a steady system, the average number of items in progress $L$ equals their arrival rate $\lambda$ times the time $W$ each one spends in the system.
 
 To pull 2,000 samples/s from S3 with one ~150 ms GET per sample, the loader must keep $2{,}000 \times 0.15 = 300$ requests in flight. A stock DataLoader keeps far fewer. Each worker handles one batch at a time and, by default, the fetcher reads that batch's samples one after another (`[dataset[i] for i in indices]`), so in-flight reads equal `num_workers`. With 8 workers that's $8 / 0.15 \approx 53$ samples/s whatever the network bandwidth; the benchmark measures 50.
 
@@ -290,7 +290,7 @@ $$
 \Pr\left(\max_r W_r \le t\right) = F(t)^N.
 $$
 
-The p99 wait is the value exceeded in only 1% of steps, i.e. $F(t) = 0.99$. A per-rank p99 is a cluster-wide disaster: with $N = 1{,}024$, the probability that *no* rank exceeds its p99 is $0.99^{1024} \approx 3 \times 10^{-5}$. To hold the cluster at p99, each rank needs to hold about p99.999. Shared tiers break the independence assumption: a slow storage service delays many ranks at once. Those correlated stalls can't be tuned away rank by rank; they have to be fixed at the shared tier. At scale, optimize the tail of the slowest rank, not the mean throughput of a typical rank.
+The p99 wait is the value exceeded in only 1% of steps, i.e. $F(t) = 0.99$. A per-rank p99 is a cluster-wide disaster: with $N = 1{,}024$, the probability that *no* rank exceeds its p99 is $0.99^{1024} \approx 3 \times 10^{-5}$. To hold the cluster at p99, each rank needs to hold about p99.999. Shared tiers break the independence assumption: a slow storage service delays many ranks at once. Those correlated stalls can't be tuned away rank by rank; they have to be fixed at the shared tier. At scale, optimize the tail of the slowest rank, not the mean throughput of a typical rank [3].
 
 ### Out-of-order delivery: `in_order=False`
 
@@ -323,12 +323,12 @@ Training data lives in object storage (S3, GCS, Azure Blob) for good reasons. It
 |---|---|---|
 | First-byte latency | Tens of ms at p50, 100–200 ms for large GETs, seconds at the tail | By Little's law, every 100 ms of latency must be paid for with in-flight requests |
 | Path bandwidth | Each GET crosses a multi-hop north-south path (front-end NIC, oversubscribed uplinks, gateways, shared storage servers and disks); one TCP flow outside a placement group is capped at 5 Gb/s (~0.6 GB/s) | A stream runs at the speed of its narrowest, most contended hop, far below the GPU node's NIC; you need dozens of parallel ranged GETs |
-| Request rate | ≥5,500 GET/s per partitioned prefix; partitions scale up gradually, returning `503 SlowDown` meanwhile | Thousands of ranks starting an epoch hit the same prefixes in the same second |
+| Request rate | ≥5,500 GET/s per partitioned prefix; partitions scale up gradually, returning `503 SlowDown` meanwhile [4] | Thousands of ranks starting an epoch hit the same prefixes in the same second |
 | Tenancy | Shared front ends, partitions, and network with every other tenant and job | Latency you can't control, correlated across all of your ranks |
 
 Four properties follow from that table, and they map directly onto the performance model from earlier.
 
-**Latency becomes concurrency.** On one of our multimodal training datasets, reading a single large, high-resolution image sample took about **1.6 s** from S3. A node that consumes 200 samples/s must therefore keep about 316 reads in flight, which means dozens of DataLoader processes per node, each with its own memory and CPU, all of it taken from the trainer.
+**Latency becomes concurrency.** Reading a single large, high-resolution image sample from S3 can take about **1.6 s**. A node that consumes 200 samples/s must therefore keep about 316 reads in flight, which means dozens of DataLoader processes per node, each with its own memory and CPU, all of it taken from the trainer.
 
 **Bandwidth is set by the narrowest hop, not by the NIC.** A GPU cluster has two networks. The **east-west** fabric (EFA or InfiniBand, 3.2–6.4 Tb/s per node) connects GPUs to each other for collectives, is non-blocking within the cluster, and never leaves it. Traffic to blob storage goes **north-south** instead: out of the node's front-end NIC (300 Gb/s on a p6-b300), up through the rack and aggregation layers, through a VPC gateway, into a regional storage service, and finally to a storage server reading from shared disks.
 
@@ -412,7 +412,7 @@ The usual fixes keep reading from blob storage and try to hide the middle layers
 - **Bigger requests.** Streaming formats (WebDataset, MosaicML MDS) pack samples into large shards, amortizing the first-byte latency. But a large GET is then capped at ~0.6 GB/s per flow, a node still needs ~90 connections to the same far-end servers, and shard-level shuffle only approximates a global shuffle.
 - **More concurrency.** Thousands of in-flight requests hide latency, but run into the per-prefix request rate, host CPU, and the shared path.
 - **Hedged reads and retries.** Duplicating slow requests trims the tail, but adds load to the very shared tier that causes it.
-- **A preprocessing service in between** (tf.data service, Ray Data). It frees host CPU, but adds a hop instead of removing one, and ships decoded tensors that are 10–100× larger than the encoded samples.
+- **A preprocessing service in between** (tf.data service [5], Ray Data, MegaScale-Data [6]). It frees host CPU, but adds a hop instead of removing one, and ships decoded tensors that are 10–100× larger than the encoded samples.
 
 These techniques are worth using, and later sections use several of them. But each one trades one layer's limit for another's. As long as every epoch crosses the same path, the path's slowest, most shared link sets the ceiling.
 
@@ -469,7 +469,7 @@ flowchart LR
 - **Fast transport.** RDMA (InfiniBand, RoCE, or EFA on AWS), kernel-bypass networking, and **GPUDirect Storage**, which DMAs from storage straight into GPU memory without a bounce through host memory.
 - **Integration with object storage.** The file system presents a bucket as a namespace: it imports metadata, lazily hydrates objects on first access, and tiers cold data back out.
 
-**Lustre** (Amazon FSx for Lustre, Azure Managed Lustre, Google Cloud Managed Lustre, DDN EXAScaler) is the HPC workhorse. Metadata servers (MDS) own the namespace and file layouts on metadata targets; object storage servers (OSS) serve file stripes from object storage targets; a kernel client talks to both over LNet (TCP or RDMA). FSx for Lustre links a file system to an S3 prefix, lazily loads each object on first read, and provisions throughput **per TiB of capacity** (for example 125–1,000 MB/s per TiB on Persistent-2). Recent versions add EFA and GPUDirect Storage. Each file system lives in a single availability zone.
+**Lustre** (Amazon FSx for Lustre, Azure Managed Lustre, Google Cloud Managed Lustre, DDN EXAScaler) is the HPC workhorse. Metadata servers (MDS) own the namespace and file layouts on metadata targets; object storage servers (OSS) serve file stripes from object storage targets; a kernel client talks to both over LNet (TCP or RDMA). FSx for Lustre links a file system to an S3 prefix, lazily loads each object on first read, and provisions throughput **per TiB of capacity** (for example 125–1,000 MB/s per TiB on Persistent-2). Recent versions add EFA and GPUDirect Storage [7]. Each file system lives in a single availability zone.
 
 **WEKA** is software-defined and runs on NVMe servers, either dedicated or converged onto application nodes. It shards metadata across *all* nodes instead of using dedicated metadata servers, runs its network stack in user space (DPDK) to bypass the kernel, protects data with distributed erasure coding, and tiers cold data to object storage behind one namespace.
 
@@ -483,34 +483,34 @@ These systems are fast, and for the right workload they are the right answer. Fo
 |---|---|
 | **You pay for a second fleet of SSDs** | GPU nodes already ship with 15–30 TB of NVMe each, mostly idle. Provisioned throughput is tied to provisioned capacity. |
 | **It scales separately from the GPU fleet** | Every cluster expansion needs a storage resizing decision, and a shared file system is a shared tier again, with noisy neighbors between jobs. |
-| **Another copy to keep in sync** | Import and export with blob storage are explicit operations. In our case, a 57.6 TiB FSx file system had accumulated 5.7 TiB of data that existed nowhere else. |
+| **Another copy to keep in sync** | Import and export with blob storage are explicit operations. |
 | **It provides more than training needs** | POSIX semantics, writes, multi-client consistency, and durability are expensive features that an immutable, read-only input path never uses. |
 
 # Invent and Simplify: A Cache on the GPU Nodes' NVMe
 
-Look at the hardware we already own. A p6-b300 node has 8 × 3.84 TB of local NVMe, about **30 TB**, that training barely touches. Across 32 nodes that is roughly **800 TB of flash** with tens of GB/s of read bandwidth per node, already paid for, and sitting one network hop from every GPU.
+Each GPU machine already has NVMe disks attached. A p6-b300 node has 8 × 3.84 TB of local NVMe, about **30 TB**, that training barely touches. A cluster of 100 such nodes holds roughly **3 PB of flash**, with tens of GB/s of read bandwidth per node, already paid for, and sitting one network hop from every GPU.
 
-So we put the cache there. A distributed cache that runs on the GPU nodes themselves has three properties no external system has:
+So put the cache there. A distributed cache that runs on the GPU nodes themselves has three properties no external system has:
 
 - **$0 of incremental storage hardware.**
 - **It scales with the GPU fleet.** Every node added to the cluster brings its own capacity, disk bandwidth, and NIC. Cache bandwidth grows in proportion to the demand.
 - **No cross-AZ or cross-region traffic.** The cache is in the same placement as the GPUs, by construction.
 
-The simplification comes from what we chose *not* to build. The cache is not a file system. It is a read-only replica of immutable, versioned datasets. It doesn't provide writes, POSIX semantics for arbitrary tools, checkpoint storage, or multi-writer consistency. That removes most of the hard parts of the parallel file systems above.
+The simplification comes from what the design chooses *not* to build. The cache is not a file system. It is a read-only replica of immutable, versioned datasets. It doesn't provide writes, POSIX semantics for arbitrary tools, checkpoint storage, or multi-writer consistency. That removes most of the hard parts of the parallel file systems above.
 
-We adopted **[Curvine](https://github.com/CurvineIO/curvine)**, an open-source (Apache-2.0) distributed cache written in Rust, rather than build one. We chose it for three properties:
+You don't have to build the engine from scratch. **[Curvine](https://github.com/CurvineIO/curvine)**, an open-source (Apache-2.0) distributed cache written in Rust [8], fits this design for three reasons:
 
 1. **Cache mode keeps blob storage authoritative**, with a 1:1 path mapping. An object is readable from S3 at the same path whether or not the cache is up. This ruled out JuiceFS, whose own chunk format makes the cache the source of truth.
-2. **Rust, no garbage collector.** That means predictable tail latency compared to the JVM-based Alluxio, which was also slower on our benchmarks (0.6 vs 2.2 GiB/s for single-threaded 256 KB sequential reads).
+2. **Rust, no garbage collector.** That means predictable tail latency compared to JVM-based caches such as Alluxio.
 3. **A simple, familiar architecture**: a Raft-replicated master, NVMe-backed workers, and a client library.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-  subgraph Node["GPU node × 32"]
+  subgraph Node["GPU node × N"]
     DL["DataLoader processes<br/>+ cache client"]
-    W["Cache worker<br/>~25 TB NVMe"]
+    W["Cache worker<br/>~30 TB NVMe"]
   end
   M["Masters × 3 · Raft<br/>namespace · block locations<br/>mount table · load jobs"]
   S3[("S3<br/>source of truth")]
@@ -529,7 +529,7 @@ flowchart TB
 - The **mount table**: which path prefixes map to which S3 buckets, in cache mode.
 - The **job runner**, which schedules cache fills onto workers.
 
-**Workers** (one per GPU node, deployed as a StatefulSet with anti-affinity) store blocks as files on local NVMe and serve them over TCP using `sendfile`, so a hit costs no copies on the worker. They heartbeat every 3 s and report the blocks they hold to the master. We run 16 MB blocks and **one replica**: S3 is the durable copy, so a second replica would double the NVMe cost to avoid an occasional S3 read.
+**Workers** (one per GPU node) store blocks as files on local NVMe and serve them over TCP using `sendfile`, so a hit costs no copies on the worker. They heartbeat every 3 s and report the blocks they hold to the master. A typical configuration uses 16 MB blocks and **one replica**: S3 is the durable copy, so a second replica would double the NVMe cost to avoid an occasional S3 read.
 
 **Clients** are a library inside each DataLoader process. They ask the master where a file's blocks are, then read directly from the workers, or straight from local disk ("short-circuit") when the block is on the same node.
 
@@ -544,111 +544,206 @@ flowchart TB
 
 Co-locating the cache with training means it competes with the trainer for the same node. Three lessons:
 
-- **Size thread pools from the cgroup, not the host.** The worker's runtime sized its thread pools from the host's 192 cores while its container was limited to 16 vCPU. CFS throttling pushed the p99 socket round trip to **14 ms against a 55 µs fabric floor**. Setting the pools explicitly and carving out CPU between the trainer and the worker (172 + 16 vCPU of 192) fixed it. It is the same bug as an unset `GOMAXPROCS` in a container.
+- **Size thread pools from the cgroup, not the host.** Runtimes often size their thread pools from the host's core count (192 vCPU on a p6-b300) even when the worker's container is limited to, say, 16 vCPU. CFS throttling then pushes the p99 socket round trip from tens of µs to milliseconds. Size the pools explicitly, and give the worker a fixed CPU budget carved out of the trainer's. It is the same bug as an unset `GOMAXPROCS` in a container.
 - **Don't cache in tmpfs next to a trainer.** A RAM tier's pages are charged to the worker's cgroup and risk an OOM kill on the same node as the trainer. The kernel page cache over NVMe gives most of the benefit for free.
-- **The disks are ephemeral.** Replacing or rebooting a node wipes its NVMe. The cache must be *disposable by design*, which shapes the failure handling below.
+- **The disks are ephemeral.** Replacing or rebooting a node wipes its NVMe. The cache must be *disposable by design*: losing a node's blocks costs refills from S3, never correctness.
 
-## Results
+## Representative results
 
-| Measurement | S3 (or cache lost) | Cache |
+On p6-b300 nodes, a warm cache changes per-read numbers by close to an order of magnitude:
+
+| Measurement | S3 | Cache (warm) |
 |---|---|---|
 | One large high-resolution image sample | 1.58 s | **0.175 s** (9×) |
-| 4 MB safetensors reads, 64 concurrent | 319 MB/s | **2,024 MB/s** warm (6.3×) |
-| Training step time | 0.5 s | **0.3 s** |
+| 4 MB object reads, 64 concurrent | 319 MB/s | **2,024 MB/s** (6.3×) |
 
-The step-time row is a natural experiment. When a worker replacement silently lost about 5 TB of cached blocks (a bug described below), step time went from 0.3 s to 0.5 s and stayed there until the blocks were reloaded.
+Losing the cache shows the same effect in reverse: when cached blocks disappear and reads fall back to S3, step time regresses until the blocks are reloaded.
 
-# Optimizing the Cache for Training
+# Optimizing the Cache Read Path
 
-A general-purpose cache gets you the first order of magnitude. The rest comes from fitting it to how training actually reads.
+A general-purpose cache gets you the first order of magnitude. The rest comes from fitting it to how training actually reads. A warm cache can still starve the GPUs. 
+The cache takes the north-south layers out of the path, but a read through it crosses a new chain of stages, and the [performance model](#the-slowest-resource-sets-the-ceiling) applies to each one: 
+the tightest stage sets the throughput, and every stage's latency must be paid for with concurrency.
 
-## The read path: a concurrency × latency product
+```mermaid
+sequenceDiagram
+  participant D as DataLoader
+  participant C as Cache client
+  participant M as Metadata service
+  participant W as Worker
+  participant S as S3
+  D->>C: read(file, range)
+  C->>M: 1 · look up blocks
+  M-->>C: block → worker
+  C->>W: 2–3 · open block, request chunks
+  W->>W: read NVMe
+  W-->>C: chunks
+  C-->>D: buffer
+  Note over C,S: on a miss: read S3, then fill a worker
+```
 
-Production pods plateaued at **~6.5 GB/s** per node against a 37.5 GB/s NIC. Tracing the client showed the plateau wasn't the network. It was the same Little's law product as the DataLoader, one level down:
+## Tracing one node's reads
 
-- The client reads each block in **128 KB chunks, one request outstanding at a time** (stop-and-wait).
-- Each reader uses **one TCP connection**, which AWS caps at 5–10 Gb/s per flow.
-- Parallel readers turn on only for files over **10 GB**, larger than any training shard.
+Start with a concrete node: 8 GPUs, each fed by 2 DataLoader workers, each worker reading one file at a time. That is 16 reads in flight. Suppose the cache client pulls each block from the worker in 128 KB chunks and waits for each chunk before requesting the next, a simple protocol that many clients use by default.
 
-Per-stream bandwidth with stop-and-wait is the chunk size divided by the time per chunk:
+One chunk costs a network round trip (~50–80 µs inside an AWS cluster), the time to push 128 KB through one TCP flow (105–210 µs at AWS's 5–10 Gb/s per-flow cap), and some server and client time (~20–40 µs). That is ~200–330 µs per 128 KB, or **0.4–0.65 GB/s per stream**. Sixteen streams deliver **6.5–10 GB/s**, against a 300 Gb/s (37.5 GB/s) NIC.
+
+The NIC is three-quarters idle. Disk, CPU, and network all have headroom. The node is limited by the same Little's law product as the DataLoader, one level down: too few streams, each too slow. The rest of this section walks the read path stage by stage. Each stage names what happens, what limits it, and what removes the limit.
+
+## 1. Metadata: one lookup per open becomes the hot spot
+
+**What happens.** Before reading, the client asks the metadata service which blocks make up the file and which worker holds each block.
+
+**The limit.** In a design with a central metadata service, this is one RPC per `open`, and the same service also handles control plane services like cache fills, block reports from workers, and eviction. Demand scales with the number of files, not bytes. A 1,024-GPU job reading 20 samples/s per GPU opens about 20,000 files/s if each sample is one file. If each sample is stored as 50 small chunk files, it opens about **1,000,000 files/s**. A restart is worse: every rank reopens everything in the same few seconds.
+
+**What removes it:**
+
+1. **Fewer, larger files.** Pack small objects into shards and read them with ranged reads. This cuts lookups by the packing factor (50× in the example above) and makes every later fix cheaper.
+2. **Cache metadata on the client.** Training data is immutable, so a file's size and block list never change for a given dataset version and can be cached indefinitely. Share the cache per node rather than per process, and keep it on local disk so a restart doesn't stampede the metadata service. Block locations, however, *do* change when workers die or are replaced. Use cached locations optimistically; on a failed read, invalidate, refetch, and report the bad location so the metadata service can fix it.
+3. **Batch lookups at job start.** One call that returns every file and block under a dataset prefix replaces millions of individual lookups.
+4. **Distribute the metadata service.** When the remaining load still exceeds one server, spread the metadata across machines. A single Raft group sends every write, and often every read, through one leader, so adding replicas adds durability but not throughput. Do this last: it is the most expensive fix, and the first three remove most of the load. The options, in rising order of cost:
+
+| Option | How it works | Gains | Costs |
+|---|---|---|---|
+| **Follower reads** | Raft followers serve lookups, using a read index or leader lease to stay consistent | Read capacity scales with the replica count; no partitioning | Block locations are often leader-only soft state, rebuilt from worker reports rather than replicated through the log. Followers need workers to report to every replica, as HDFS DataNodes report to both NameNodes [9]. |
+| **Static federation** | Partition the namespace by dataset or path prefix; each partition is an independent metadata group; the client routes with a static map | Metadata capacity scales linearly; each partition is its own failure domain. Training never renames across datasets, so no transaction spans partitions. | Workers must belong to one group (fragmenting cache capacity) or serve several groups with a separate block pool per group, as in HDFS Federation |
+| **Sharded metadata store** | Store inodes and block maps in a distributed transactional key-value store (Tectonic on ZippyDB [10], Colossus on Bigtable, HopsFS on NDB), or migrate subtrees between servers (CephFS) | Fully elastic | Cross-shard transactions for create and rename; months of work, mostly for mutable-namespace features an immutable read cache never uses |
+| **No location table** | Compute each block's worker from a hash: `owner = rendezvous_hash(block_id, live_workers)`. The only shared state is a small, epoch-numbered membership list. | Lookups disappear from the read path. Stale block locations become impossible, and a membership change moves only $1/N$ of the blocks. | No placement flexibility: data can't be pinned to a chosen node, and rebalancing follows the hash. That suits shuffled training reads, and nothing else. |
+
+For an immutable training cache, static federation plus a client-side metadata cache covers most clusters. Move to hash-based placement when stale block locations, rather than lookup load, become the main source of trouble.
+
+## 2. Placement: a shuffled read is almost never local
+
+**What happens.** The metadata service decides which worker stores each block, and therefore which worker serves each read.
+
+**The limit.** Two effects. First, if a whole file lands on the worker that filled it, every reader of a popular file shares one worker's NIC and disks. Second, under a **global shuffle**, any sample is read by a random one of the $N$ nodes, so a block is on the reading node with probability $1/N$: 1% on a 100-node cluster. Putting the cache on the GPU nodes doesn't, by itself, make reads local.
+
+**What removes it:**
+
+- **Stripe blocks, not files, across workers.** Hash each block to a worker, so reads spread evenly and aggregate bandwidth grows with the node count. With a global shuffle, an even spread matters more than locality.
+- **Make locality part of the sampler.** In data-parallel training, which rank processes a sample doesn't matter, because gradients are averaged across ranks. A cache-aware sampler, in the spirit of CoorDL's partitioned caching [11], gives each rank, every epoch, a fresh random permutation of the samples cached *on its own node*. Each global batch is then a stratified sample over random hash partitions, statistically close to a uniform shuffle. Reads go from $1/N$ local to nearly 100% local, and a local read skips the network entirely. The costs: partitions of uneven size need balancing, and a failed node's samples must be remapped (rendezvous hashing limits the remap to $1/N$ of the data).
+- **Place by topology at scale.** Put each dataset on a *cell* of nodes inside one rack or network block, sized by the read bandwidth it needs, so its traffic never crosses an oversubscribed spine. Prefer to schedule jobs onto the cell where their data is warm, with soft affinity and a bounded wait, never a hard constraint. Kueue's topology-aware scheduling and admission checks are natural hooks.
+
+## 3. Transfer: stop-and-wait caps each stream
+
+**What happens.** The client opens a block on a worker and pulls it over TCP in chunks of size $C$.
+
+**The limit.** With one chunk outstanding at a time, one stream delivers
 
 $$
-BW_{\text{stream}} \approx \frac{C}{\mathrm{RTT} + C / B_{\text{flow}} + t_{\text{server}}} \approx \frac{128\ \text{KB}}{200\text{–}330\ \mu\text{s}} \approx 0.4\text{–}0.65\ \text{GB/s}.
+BW_{\text{stream}} \approx \frac{C}{\mathrm{RTT} + C / B_{\text{flow}} + t_{\text{server}}},
 $$
 
-At 6.5 GB/s, only 10–16 streams are effectively in flight per node: a handful of DataLoader workers, each with about one read outstanding. The levers, in order of cost:
+which is the 0.4–0.65 GB/s from the trace above. Two terms cap it. Small chunks make the round trip dominate, and AWS's per-flow cap $B_{\text{flow}}$ limits even a perfectly pipelined stream. Node throughput is then streams × per-stream rate, and the DataLoader supplies only a few streams.
 
-| Lever | Effect |
+**What removes it**, in order of cost:
+
+| Fix | Effect on the formula |
 |---|---|
-| Larger chunks (1–4 MB) | 8–32× fewer round trips per byte; one stream reaches the per-flow cap |
-| Parallel readers for shard-sized files | Several flows per file, past the per-flow cap |
-| Client-side sub-range splitting | Split a large ranged read into concurrent block-aligned pieces, each on its own flow and often a different worker |
-| ENA Express | Moves TCP onto AWS's SRD transport; 25 Gb/s per flow |
-| Remove client copies | Skip zero-filling the buffer and copy chunks once; frees DataLoader CPU |
-| Pipelined or credit-based streaming | Keep $W$ chunks in flight per stream, or let the worker push; per-stream bandwidth becomes $\min(B_{\text{flow}}, W C / \mathrm{RTT})$ |
-| RDMA over EFA | No per-flow cap, near-zero CPU per byte, but it shares NICs with NCCL collectives; worth it only once TCP hits its CPU-per-byte limit |
+| Larger chunks (1–4 MB) | Round trips shrink to a few percent of chunk time; one stream rises from ~0.5 GB/s to the per-flow cap |
+| Several streams per read | Split a large read into concurrent, block-aligned sub-ranges, each on its own flow and often a different worker; node throughput multiplies by the split factor |
+| ENA Express | Moves TCP onto AWS's SRD transport, raising $B_{\text{flow}}$ to 25 Gb/s (~3 GB/s) |
+| Pipelining or server push | Keep $W$ chunks in flight per stream, or let the worker stream under credit-based flow control; one stream delivers $\min(B_{\text{flow}},\, W C / \mathrm{RTT})$ |
+| RDMA over EFA | Removes the per-flow cap and nearly all CPU per byte, but shares NICs with the training job's collectives; worth it once TCP reaches its CPU-per-byte limit |
 
-## Metadata off the hot path
+Rerun the trace with two of these fixes. Larger chunks bring each stream to the cap, ~1.25 GB/s inside a placement group. Splitting each read four ways turns 16 reads into 64 streams. That is up to 80 GB/s of demand, more than the 37.5 GB/s NIC, so the NIC becomes the limit, which is where it should be.
 
-Every `open` costs one master RPC, served under a single global namespace lock that is also held, exclusively, by cache fills and block reports. Whether that matters depends on the data layout: one file per Zarr chunk can mean hundreds of thousands of opens per second, while one open per shard is a few thousand. In order:
+## 4. Connections: per-process pools hide dead workers
 
-1. **Fix the layout.** Shard small objects into larger files, and read them with ranged reads.
-2. **Cache metadata on the client.** Training data is immutable, so a file's status and block list can be cached indefinitely, keyed by dataset version. Block *locations* change when workers die, so use them optimistically: on a failed read, invalidate, refetch, and tell the master the location was bad.
-3. **Cache shard indexes.** A sharded read is an index read followed by a chunk read; caching the index halves the round trips.
-4. **Only then scale out the master**, by federating independent master groups per dataset group.
+**What happens.** Clients keep pools of open TCP connections to workers, so a read skips the handshake.
 
-## Failure recovery: optional, never wrong
+**The limit.** Pooling saves less than it seems. A new connection inside a cluster costs one round trip plus socket setup, about 0.1–0.3 ms, a few percent of a multi-millisecond block read. What actually hurts is *scope* and *failure detection*. Pools are usually per process, so connections multiply by the number of DataLoader processes, and each process discovers a failed worker on its own. A pooled connection to a worker that died without closing its sockets looks healthy. The next read on it waits out the full timeout, often a minute, separately in every process. Under synchronous training, one such stall on one rank stalls the job.
 
-The cache contract is that it may be slow or absent, but it may never return wrong, partial, or falsely missing data. In machine learning, wrong data is worse than slow data, because it silently corrupts experiments instead of failing them. That contract is enforced at the client boundary:
+**What removes it:**
 
-- **A successful read delivered every byte it promised.** We saw intermittent *empty* reads from entries still being filled and from a length that raced the reader. Any short read is now an error, which falls back to S3.
-- **"Not found" must mean not found.** On a cache-mode mount, the cache's not-found has already consulted S3, so it is authoritative and makes no further S3 calls. Every other error falls back. Getting this wrong once caused training workers to silently skip samples.
+- **One pool per node.** A node agent owns all connections, and DataLoader processes reach it over a Unix socket or shared memory. There are fewer connections, a failure seen once is known to every process, and no socket is ever inherited across `fork()`.
+- **Size pools by bandwidth, not by requests.** Keep $K = \lceil \text{target bandwidth per worker} / B_{\text{flow}} \rceil$ connections per worker.
+- **Detect failure in seconds.** Set TCP keepalive and `TCP_USER_TIMEOUT` in seconds, give each chunk a deadline of a few times its p99 instead of minutes, evict a worker's whole pool on its first hard failure, and subscribe to cluster membership so departed workers are dropped before anyone reads from them.
 
-**Stale locations are the classic bug of this architecture.** The master's block-location table is *soft state*, rebuilt from worker reports, as in HDFS. It can disagree with reality in both directions: a replaced worker with a wiped disk re-registers under a new ID while its old locations survive ("ghost" locations), and a delayed report can resurrect a block that was invalidated. Clients fell back to S3 silently, the reload logic checked file validity rather than live locations, and so the cache never healed. That is the incident that cost us 5 TB of cached blocks and 0.2 s per step. The fixes, from patch to principle:
+## 5. Copies: every pass over the bytes costs trainer CPU
 
-- Validate reported blocks against the inode's current block list, atomically with the commit (our upstream fix).
-- **Client-reported read failures**, so the master drops a bad location within seconds.
-- **Worker incarnation epochs**: accept a report only from the worker's current session.
-- Consider a design with *no* location table at all (below).
+**What happens.** The worker reads the block from NVMe and sends it. The client receives the bytes into a buffer and hands it to the DataLoader.
 
-**Dead workers must be detected in seconds, not minutes.** A pooled connection to a worker that died without closing its sockets looks healthy until a read on it stalls for the full 60 s timeout, separately in every DataLoader process. The defenses: TCP keepalive and `TCP_USER_TIMEOUT` measured in seconds, per-chunk deadlines near a few times p99 instead of 120 s, evicting a worker's whole connection pool on its first hard failure, and subscribing to cluster membership so departed workers are dropped proactively.
+**The limit.** The cache shares the node with the trainer and the decoder, which want every core. Each pass over the bytes, and each oversized thread pool, takes CPU from them. Common waste: copying through user space on the worker, zero-filling a client buffer before overwriting it, copying each chunk again on the client, extra copies in Python, and runtimes that size thread pools from the host's cores instead of the container's limit.
 
-**Protect the source of truth during an outage.** When the cache is down, every read falls back to S3 at once. A **circuit breaker** stops paying the timeout on every read, and a shared **fallback budget** (a token bucket) prevents a thundering herd of `503 SlowDown`.
+**What removes it:**
 
-**Replication doesn't protect against correlated failures.** Our worst outage came from an unrotated log file that filled the disks of all three masters; Kubernetes evicted all three for disk pressure, and their journals came back corrupt. Raft tolerates independent failures, not the same bug on every replica. For a read cache, the right recovery is cheap: rebuild empty and refill from S3.
+- **Zero-copy on the worker:** `sendfile` from the page cache, large aligned NVMe reads at high queue depth (`io_uring`), and a volume striped across all drives.
+- **Zero-copy on the client:** receive directly into the final buffer, expose it to NumPy or PyTorch through the buffer protocol, and release the GIL during I/O.
+- **Coalesce ranges:** merge adjacent byte ranges, such as neighboring chunks inside a shard, into one longer read.
+- **Pin and size threads:** size thread pools to the cgroup, and keep worker threads and memory on the NIC's NUMA node.
 
-**Pre-warm, don't wait for organic refill.** Refilling a wiped worker one miss at a time takes weeks. Bulk load jobs at job admission bring a node back in hours.
+## 6. Misses: cold blocks hit S3 twice
 
-## Locality-aware caching and scheduling
+**What happens.** On a miss, the data comes from S3 and is written into the cache.
 
-Co-locating cache and GPUs doesn't by itself make reads local. Under a **global shuffle**, any sample is read by a random one of the $N$ nodes, so a block is on the reading node with probability $1/N$: about 3% on 32 nodes. What matters at that point is aggregate bandwidth and an even spread of blocks across workers, not locality.
+**The limit.** If the client reads S3 inline while a worker separately fills the cache, every miss is read from S3 twice. Without coordination, many ranks missing the same cold block each go to S3 at once. And a cold cache at job start puts the whole first epoch back on the north-south path.
 
-Locality has to be *designed in*, and data-parallel training allows it. Which rank processes a sample doesn't matter, because gradients are averaged across ranks. A **cache-aware sampler** gives each rank, every epoch, a fresh random permutation of the samples cached *on its own node*, with blocks hash-partitioned across nodes. Each global batch is then a stratified sample over random partitions, which is statistically close to a uniform shuffle, and reads go from $1/N$ local to nearly 100% local. The costs are balancing partitions of uneven size and remapping on failure; rendezvous hashing keeps the remap to $1/N$ of the data.
+**What removes it:**
 
-At larger scale, the same idea extends to the scheduler:
+- **Worker read-through with single-flight.** The worker that owns the block fetches it from S3 once, holds concurrent requests for it until it arrives, streams it to all of them, and keeps it.
+- **Pre-warm at job admission.** Bulk-load the dataset before the job starts instead of refilling it one miss at a time.
+- **Prefetch from the known future.** The sampler is seeded, so the epoch's whole access order is computable. A prefetcher running minutes ahead of training turns misses into a buffering problem; NoPFS [12] builds its distributed caching policy on exactly this clairvoyance.
+- **Evict for epochs, not recency.** When the dataset is larger than the cache and every epoch reshuffles, every sample's reuse distance is a full epoch. LRU then gets the same hit rate as pinning a fixed fraction of the dataset, while constantly churning NVMe writes and S3 refills [11]. Pin a stable subset, or evict the block needed furthest in the future; Belady's algorithm [13] is implementable here because the future is known.
 
-- **Dataset-affine placement.** Place each dataset on a *cell* of nodes, sized by the read bandwidth it needs rather than its capacity, so its traffic stays within a rack or network block instead of crossing an oversubscribed spine.
-- **Cache-aware scheduling.** Prefer to schedule a job onto the cell where its dataset is already warm, using soft affinity and delay scheduling, never hard constraints, so GPUs never sit idle waiting for locality. Kueue's topology-aware scheduling and admission checks are natural hooks; an admission check can also trigger the pre-warm.
-- **Dataset-granular eviction.** Evict whole datasets, not least-recently-used blocks, so one job's cold scan can't evict another job's working set.
+## Which stage to check first
 
-## Taming the tail under synchronous training
+Each stage leaves a distinct signature. Check the symptom, then the metric that confirms it:
 
-Synchronous training turns each rank's p99.999 into the cluster's step time. The cache removes the biggest source of tail latency, the shared blob store, but the remaining tail needs explicit work:
-
-- **Prefetch from the known future.** The sampler is seeded, so the whole epoch's access order is computable in advance. A prefetcher that runs minutes ahead of training turns tail latency into a buffering problem.
-- **Evict for epochs, not recency.** When the dataset is larger than the cache and every epoch reshuffles, the reuse distance of every sample is a full epoch. LRU then achieves the hit rate of simply pinning a fixed fraction of the dataset, while constantly churning NVMe writes and S3 refills. Pin a stable subset, or evict the block needed furthest in the future (Belady's algorithm is implementable here, because the future is known).
-- **Hedge slow reads.** After a read exceeds the p95 latency, issue a duplicate to another source (another replica, or S3), under a budget that caps the extra load.
-- **Fail fast to the fallback.** Short per-chunk deadlines and the circuit breaker bound the worst case of any one read.
-- **Don't let one slow batch block the others.** [`in_order=False`](#out-of-order-delivery-in_orderfalse) keeps a slow read from stalling the finished batches behind it.
-- **Measure the stall, per rank.** Export each rank's `data_wait / step_time` and alert on the slowest rank, not the average. The data-stall fraction is the metric that ties every optimization in this post back to GPU utilization.
+| Symptom | Stage | Confirm with | First fix |
+|---|---|---|---|
+| Node read throughput far below the NIC, with CPU and disks idle | Transfer | Streams in flight × per-stream rate | Larger chunks, then more streams per read |
+| `open` latency spikes at job start or during fills | Metadata | Metadata RPC rate and queueing per training step | Larger files; a node-level metadata cache |
+| A few workers' NICs saturated while others idle | Placement | Bytes served per worker | Stripe blocks across workers |
+| Stalls that last exactly the client timeout, after a worker restart | Connections | Stall duration vs. configured timeout | Keepalive, per-chunk deadlines, pool eviction |
+| DataLoader cores busy in `memcpy` or `memset` | Copies | CPU flame graph of a DataLoader process | Zero-copy hand-off |
+| S3 GETs at about twice the miss rate, `503 SlowDown` at job start | Misses | S3 request rate vs. cache miss rate | Single-flight read-through; pre-warm |
 
 
-# Reference
 
-Dataloading pipeline performance modeling
-https://arxiv.org/pdf/2609.
+# Putting It Together
 
-https://arxiv.org/pdf/2504.09844
-https://spcl.inf.ethz.ch/Publications/.pdf/dryden-nopfs.pdf
+Every idea in this post comes from one model. A data-loading pipeline is a chain of stages that share physical resources: NIC, NVMe, CPU cores, memory bandwidth, PCIe. Three rules govern it:
 
-https://spcl.inf.ethz.ch/Publications/.pdf/dryden-nopfs.pdf?utm_source=chatgpt.com_
+1. **The tightest resource sets the ceiling.** Throughput is $\min_r C_r / D_r$. Fixing anything else changes nothing, and a fix that spends a different resource can make training slower.
+2. **Latency must be paid for with concurrency.** By Little's law, a stage with latency $W$ needs $\lambda W$ requests in flight to sustain rate $\lambda$. Buffers absorb jitter, never a sustained deficit.
+3. **Synchronization turns the tail into the median.** With $N$ ranks, a step waits for the slowest one, so each rank must hold roughly its p99.999 for the cluster to hold its p99.
+
+Apply those rules layer by layer, from the GPU outward, and each layer has a characteristic bottleneck and a characteristic fix:
+
+| Layer | Typical bottleneck | What removes it |
+|---|---|---|
+| On-host DataLoader | Too few reads in flight; head-of-line blocking; CPU-bound decode | Concurrency inside each worker (`__getitems__` with threads), a prefetch budget sized for jitter, `in_order=False`, and enough cores for decode |
+| Path to blob storage | First-byte latency, per-flow caps, oversubscribed north-south hops, a shared multi-tenant service, every epoch | Move the data inside the cluster: read blob storage once, then serve from NVMe one hop or zero hops from the GPU |
+| Where the in-cluster tier lives | A second storage fleet that scales separately from the GPUs | A distributed cache on the GPU nodes' own NVMe, so capacity and bandwidth grow with the fleet |
+| Cache read path | Metadata lookups per open, uneven placement, stop-and-wait transfers, per-process connections, copies, double-read misses | Larger files and cached metadata, striped and sampler-aware placement, larger chunks and more streams, node-level connection pools, zero-copy hand-off, single-flight fills and prefetch |
+
+The order matters as much as the fixes. Measure the data-stall fraction on the slowest rank first. Then find the layer whose resource is saturated, and fix that layer before touching the next one.
+
+## Open questions
+
+A data-loading system has room for many deeper optimizations than one post can cover. This post gives a high-level map: the scope of the system design, the layers of the software stack, and the common optimization techniques at each layer. For curious readers, here are some open questions to explore further:
+
+- **Should the cache hold decoded data?** When decode dominates CPU, caching preprocessed tensors trades CPU for NVMe and network bandwidth, 10–100× more bytes per sample. Where is the crossover for your sample sizes, and how would you rerun the [worked example](#worked-example-a-cache-that-makes-training-slower) to find it?
+- **Should decode move to the GPU?** Hardware decoders (NVDEC, nvJPEG) free host cores, but take GPU time and memory from training. At what ratio of CPU cores to GPU FLOPs does that trade pay off?
+- **Can storage traffic share the RDMA fabric with collectives?** RDMA removes per-flow caps and CPU cost, but storage bursts on the same NICs can stretch all-reduce time. How would you schedule or rate-limit reads so they never land on the step's critical path?
+- **Does a cache-aware sampler change what the model learns?** Stratified sampling over hash partitions is statistically close to a uniform shuffle. What experiment would convince you it doesn't affect convergence for your model?
+- **Does the design hold at 10,000+ GPUs?** A flat cache across every node meets oversubscribed spines and a larger blast radius. Is the answer cells per rack, a regional tier in front of blob storage, or something else?
+- **How far does a known access order go?** The sampler already determines every read of the epoch. Could that schedule replace the metadata service, the eviction policy, and the prefetcher with one plan computed at job start?
+
+# References
+1. PyTorch. `torch/utils/data/dataloader.py`. <https://github.com/pytorch/pytorch/blob/main/torch/utils/data/dataloader.py>
+2. J. D. C. Little. "A Proof for the Queuing Formula: $L = \lambda W$." *Operations Research*, 9(3):383–387, 1961.
+3. J. Dean and L. A. Barroso. "The Tail at Scale." *Communications of the ACM*, 56(2):74–80, 2013.
+4. Amazon Web Services. "Best practices design patterns: optimizing Amazon S3 performance." *Amazon S3 User Guide*. <https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html>
+5. A. Audibert, Y. Chen, D. Graur, A. Klimovic, J. Šimša, and C. A. Thekkath. "tf.data service: A Case for Disaggregating ML Input Data Processing." In *Proceedings of the ACM Symposium on Cloud Computing (SoCC '23)*, 2023.
+6. J. Zhao, Q. Lu, W. Jia, B. Wan, L. Zuo, J. Feng, J. Jiang, Y. Chen, S. Cao, J. He, K. Jiang, Y. Hu, S. Nong, Y. Peng, H. Lin, and C. Wu. "MegaScale-Data: Scaling Dataloader for Multisource Large Foundation Model Training." In *Proceedings of the European Conference on Computer Systems (EuroSys '26)*, 2026. <https://arxiv.org/abs/2504.09844>
+7. Amazon Web Services. "What is Amazon FSx for Lustre?" *Amazon FSx for Lustre User Guide*. <https://docs.aws.amazon.com/fsx/latest/LustreGuide/what-is.html>
+8. Curvine. <https://github.com/CurvineIO/curvine>
+9. K. Shvachko, H. Kuang, S. Radia, and R. Chansler. "The Hadoop Distributed File System." In *IEEE 26th Symposium on Mass Storage Systems and Technologies (MSST)*, 2010.
+10. S. Pan et al. "Facebook's Tectonic Filesystem: Efficiency from Exascale." In *19th USENIX Conference on File and Storage Technologies (FAST '21)*, 2021.
+11. J. Mohan, A. Phanishayee, A. Raniwala, and V. Chidambaram. "Analyzing and Mitigating Data Stalls in DNN Training." *Proceedings of the VLDB Endowment*, 14(5):771–784, 2021.
+12. N. Dryden, R. Böhringer, T. Ben-Nun, and T. Hoefler. "Clairvoyant Prefetching for Distributed Machine Learning I/O." In *Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC '21)*, 2021. <https://spcl.inf.ethz.ch/Publications/.pdf/dryden-nopfs.pdf>
+13. L. A. Belady. "A Study of Replacement Algorithms for a Virtual-Storage Computer." *IBM Systems Journal*, 5(2):78–101, 1966.
+
+<!-- TODO: the original notes listed "Dataloading pipeline performance modeling — https://arxiv.org/pdf/2609." with an incomplete arXiv ID. Add the full citation here once the ID is known. -->
