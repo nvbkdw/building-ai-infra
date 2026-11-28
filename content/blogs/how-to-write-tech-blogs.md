@@ -3,7 +3,7 @@ title: "Writing Technical Posts Engineers Can Use"
 date: 2026-11-27
 tags: ["technical-writing", "engineering-blogs", "documentation"]
 author: "Ryan H."
-description: "A step-by-step method for turning a debugging session, benchmark, or design decision into a technical blog post that a peer can act on."
+description: "A step-by-step guide to writing in-depth blog posts that make complex technical ideas accessible to a wider audience"
 summary: "Start from a real question, write a one-sentence brief, pick a shape, build the skeleton first, back every claim with evidence, edit in three passes, and give your reviewer a task."
 ShowToc: true
 TocOpen: true
