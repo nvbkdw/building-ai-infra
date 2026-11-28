@@ -12,7 +12,7 @@ math: true
 
 # Introduction
 
-Large models are trained on clusters of GPUs, and the most common way to scale up training is **data parallelism**: every *rank* holds a replica of the model and consumes its own, unique slice of each global batch. A rank is one GPU, or a group of GPUs when the model itself is also split with tensor or pipeline parallelism. Every training step on every rank runs the same loop:
+Large models are trained on clusters of GPUs, and the most common way to scale up training is **data parallelism**: every *rank* holds a replica of the model and consumes its own unique slice of each global batch. A rank is one GPU, or a group of GPUs when the model itself is also split with tensor or pipeline parallelism. Every training step on every rank runs the same loop:
 
 1. **Load**: the host CPU fetches and preprocesses the rank's next batch and copies it into GPU memory.
 2. **Forward**: the GPU runs the model on the batch and computes the loss.
@@ -45,20 +45,24 @@ For each FLOP of GPU compute, a B200 server has roughly 4–8× less CPU, memory
 | Audio, 30 s at 16 kHz mono     | ~0.5 MB (FLAC)              | ~2 MB (float32)    |
 | Video, 5 s of 1080p at 30 fps  | ~3–6 MB (H.264, 5–10 Mb/s)  | ~930 MB (150 frames) |
 
-These models are data hungry. A single video clip carries about 100,000× the decoded bytes of a text sample, and training consumes millions of clips. Each step pulls more bytes from storage and expands them more than 100× in the decoder. As models grow and shift toward richer media, the dataloading throughput they demand grows faster than the hosts that feed them.
+These models are data hungry. A single video clip carries about 100,000× the decoded bytes of a text sample, and training consumes millions of clips. Each step pulls more bytes from storage and expands them more than 100× in the decoder. As models grow and shift toward richer media, the data-loading throughput they demand grows faster than the hosts that feed them.
 
 **Synchronization amplifies every stall.** Step 4 is a barrier, so the cluster runs at the pace of its slowest rank. If each rank independently stalls on data in 1% of steps, an 8-GPU job hits a stall in about 8% of steps. A 1,024-GPU job hits one in nearly every step ($1 - 0.99^{1024} \approx 99.997\%$). Tail latency at a single rank becomes the cluster's median step time.
 
 An idle GPU still costs the same per hour. A dataloader that leaves GPUs waiting 10% of the time on a 1,000-GPU cluster wastes the equivalent of 100 GPUs.
 
-The GPU waits on data less than this loop suggests, because three components run concurrently:
+The GPU waits on data less than this loop suggests, because four components run concurrently:
 
-- **Dataloader** (CPU worker processes): reads, decodes, transforms, and collates samples into batches, then parks them in a bounded prefetch queue.
+- **Data storage** (blob storage such as S3, optionally fronted by a cache): holds the encoded samples and serves the dataloader's read requests over the network or from local disk.
+- **Dataloader** (CPU worker processes): reads samples from storage, decodes, transforms, and collates them into batches, then parks the batches in a bounded prefetch queue.
 - **Training loop** (the Python main process): pulls the next batch from the queue, issues the host-to-device copy, and *launches* the forward, backward, and optimizer kernels. Launches are asynchronous, so they return immediately.
 - **GPU executor** (CUDA streams and the GPU): drains the queue of launched kernels in order and does the actual math and communication.
 
 ```mermaid
 flowchart LR
+  subgraph DS["Data storage"]
+    B[("blob storage<br/>· cache")]
+  end
   subgraph DL["Dataloader · CPU workers"]
     W["read · decode<br/>transform · collate"] --> Q[("prefetch<br/>queue")]
   end
@@ -66,16 +70,18 @@ flowchart LR
     S["next(batch)<br/>H2D copy<br/>launch kernels"]
   end
   subgraph GX["GPU executor"]
-    ST[["CUDA stream<br/>kernel queue"]] --> G["fwd · bwd<br/>all-reduce · step"]
+    KQ[["CUDA stream<br/>kernel queue"]] --> G["fwd · bwd<br/>all-reduce · step"]
   end
+  B -- "encoded samples" --> W
   Q -- "batch k+1" --> S
-  S -- "async launch" --> ST
+  S -- "async launch" --> KQ
 ```
 
-While the GPU is busy with step $k$, the training loop has already queued its work, and the workers are preparing batches $k+1, k+2, \dots$. The GPU stalls only when the training loop asks for a batch and the prefetch queue is empty. Prefetching hides short hiccups but not a sustained deficit: in steady state the dataloader must *produce* batches at least as fast as the GPUs *consume* them.
+While the GPU is busy with step $k$, the training loop has already queued its work, and the workers are reading and preparing batches $k+1, k+2, \dots$. The GPU stalls only when the training loop asks for a batch and the prefetch queue is empty. Prefetching hides short hiccups but not a sustained deficit: in steady state the dataloader must *produce* batches at least as fast as the GPUs *consume* them.
 
 Producing a batch is more than a function call. Behind the dataloader sits a data-movement pipeline that moves raw bytes from blob storage (such as S3) over the network, through caches in RAM or NVMe, through CPU decode and augmentation, into pinned host memory, and finally across PCIe into GPU HBM. Each hop has its own bandwidth, latency, and contention, and the slowest one sets the ceiling.
 
+This post follows that pipeline outward from the GPU. It first builds a performance model for the whole pipeline, then tunes the on-host DataLoader, then examines why blob storage can't keep up, and finally designs a distributed cache on the GPU nodes' own NVMe that removes the bottlenecks in between.
 
 # Storage Hierarchies and Data Flow
 
@@ -173,9 +179,11 @@ $$
 
 Training gets **slower** (148 ms steps instead of 128 ms), because the cache moved the bottleneck from CPU to NVMe. Always recompute every resource's demand after a change, not just the one you meant to save.
 
-# On-Host Dataloader
+The same model applies to every stage of the pipeline. The next section starts with the stage closest to the GPU: the dataloader on each host.
 
-## PyTorch DataLoader Anatomy
+# The On-Host DataLoader
+
+## PyTorch DataLoader anatomy
 
 The `torch.utils.data.DataLoader` is the on-host end of the pipeline: it turns sample indices into batches sitting in pinned host memory, ready to copy to the GPU. With the default `num_workers=0`, it fetches, decodes, and collates every batch inside the training loop itself, so the GPU waits for all of it. With `num_workers > 0`, it switches to a multiprocess design (`_MultiProcessingDataLoaderIter` in [`dataloader.py`](https://github.com/pytorch/pytorch/blob/main/torch/utils/data/dataloader.py) [1]) in which dataset I/O, transforms, and collation run inside worker processes. The main process only dispatches indices and receives results; an optional pinning thread prepares host tensors for the copy; the training loop schedules the host-to-device copy and GPU work.
 
@@ -219,7 +227,7 @@ Cylinders are queues (data at rest); rectangles are processes and threads (work)
 
 These details from the source map directly onto the performance model of the previous section:
 
-- **Concurrency is one batch per worker.** A worker processes its tasks one at a time, and without `__getitems__` it fetches a batch's samples one after another. So the loader has at most `num_workers` batches, and often `num_workers` sample reads, in flight. That's $L$ in Little's law.
+- **Concurrency is one batch per worker.** A worker processes its tasks one at a time, and without `__getitems__` it fetches a batch's samples one after another. So the loader has at most `num_workers` batches, and often `num_workers` sample reads, in flight. That is the concurrency $L$ in Little's law, covered below.
 - **The prefetch budget counts tasks, not ready batches.** When an epoch starts, the iterator dispatches `prefetch_factor × num_workers` tasks (`prefetch_factor` defaults to 2) and then replaces each batch it yields with one new task. Outstanding work therefore never exceeds that budget, but the budget includes batches still being fetched or decoded. It caps the prefetch buffer $Q$ from above; it doesn't guarantee that $Q$ batches are ready.
 - **Order is enforced in the main process.** Dispatch is round-robin, and with `in_order=True` the main process must yield batch $k$ before $k+1$. One slow batch holds back all the finished batches behind it.
 - **Pinning is one serial thread.** All batches pass through a single `pin_memory` thread that copies them into pinned memory. That is an extra full copy of every batch, on one thread that shares the main process with the training loop. For large batches it can become the serial bottleneck.
@@ -228,7 +236,7 @@ These details from the source map directly onto the performance model of the pre
 - **Workers restart every epoch** unless `persistent_workers=True`. Each restart respawns the processes and, with the `spawn` start method, re-pickles the dataset object, which pauses the pipeline at every epoch boundary.
 
 
-## DataLoader Optimizations
+## DataLoader optimizations
 
 Each DataLoader knob acts on one term of the performance model. `num_workers` and `__getitems__` set the concurrency $L$ that hides read latency. `prefetch_factor` bounds the buffer $Q$ that absorbs jitter. `in_order` decides whether one slow batch stalls the batches behind it. The numbers below come from [a small benchmark script](/dataloader-bench.py) that simulates a remote read with a 150 ms sleep per sample (batch size 32, 8 workers; PyTorch 2.15, Apple M4 Max), so you can rerun it and change the parameters.
 
@@ -312,6 +320,7 @@ The tail collapses because the other workers keep delivering while one is stuck.
 
 One side effect for training: batches reach the rank in a different order from the sampler's. That's harmless with random sampling. It does matter if you need bit-exact reproducibility, or if you resume mid-epoch by counting batches yielded.
 
+These knobs raise concurrency and absorb jitter on the host. They can't speed up the tier the DataLoader reads from. For most training data, that tier is blob storage.
 
 # Blob Storage: The Constraint
 
@@ -383,13 +392,13 @@ Every row runs into a wall before the NIC does:
 1. **Small requests are latency-bound.** A 256 KB GET spends 99% of its time waiting for the first byte. Reaching line rate takes thousands of connections in flight and ~143,000 GETs/s from one node, 26× the 5,500 GET/s that a single S3 prefix supports. Thousands of in-flight requests also means thousands of DataLoader threads, sockets, and buffers on the host.
 2. **Large requests are flow-cap-bound.** A 64 MB GET mostly streams, but at 0.6 GB/s no matter how fast the NIC is. It still takes ~90 parallel connections, and a large object lives on a few storage servers and disks, so those connections pile onto the same far-end devices.
 3. **Every byte costs host CPU.** TLS decryption, HTTP parsing, checksums, and kernel TCP processing cost roughly one core per 10–20 Gb/s received. Line rate needs 15–30 cores, the same cores that decode and augmentation need.
-4. **The path is shared, and the minimum wins.** Even if one node opened enough connections, all of its flows share the rack's oversubscribed uplinks, the VPC gateway, and the storage service with every other node and tenant. Thirty-two nodes each pulling 37.5 GB/s is 1.2 TB/s of north-south traffic, which those links are not provisioned to carry. In practice, S3's guidance for a single instance tops out around 100 Gb/s (12.5 GB/s), a third of this NIC.
+4. **The path is shared, and the minimum wins.** Even if one node opened enough connections, all of its flows share the rack's oversubscribed uplinks, the VPC gateway, and the storage service with every other node and tenant. A hundred nodes each pulling 37.5 GB/s is 3.75 TB/s of north-south traffic, which those links are not provisioned to carry. In practice, S3's guidance for a single instance tops out around 100 Gb/s (12.5 GB/s), a third of this NIC.
 
 So the per-node ceiling from blob storage is set by request latency, per-flow caps, request-rate limits, host CPU, and the shared path, not by the NIC. And all of this describes the *average*. The [tail](#synchronization-amplifies-the-tail) of a shared service is wider still, and the worst moments are bursts: an epoch boundary or a restart of a 1,000-GPU job asks every rank for a cold start at once, on the same prefixes, through the same links.
 
 # First Principles: Remove the Middle Layers
 
-Strip the problem down to what must be true. Every rank must receive batch $k+1$ before it finishes step $k$, every step, *including at the slowest rank*. A distributed blob storage itself isn't the bottleneck. It holds the bytes durably and can serve enormous aggregate throughput. What limits dataloading throughput is how data is been transfered: everything *between* the bytes and the GPU. 
+Strip the problem down to what must be true. Every rank must receive batch $k+1$ before it finishes step $k$, every step, *including at the slowest rank*. The blob storage service itself isn't the bottleneck. It holds the bytes durably and can serve enormous aggregate throughput. What limits data-loading throughput is how the data travels: everything *between* the bytes and the GPU.
 
 Go back through the previous section and ask, for each wall, which layer of the path put it there:
 
@@ -488,7 +497,7 @@ These systems are fast, and for the right workload they are the right answer. Fo
 
 # Invent and Simplify: A Cache on the GPU Nodes' NVMe
 
-Each GPU machine already has NVMe disks attached. A p6-b300 node has 8 × 3.84 TB of local NVMe, about **30 TB**, that training barely touches. A cluster of 100 such nodes holds roughly **3 PB of flash**, with tens of GB/s of read bandwidth per node, already paid for, and sitting one network hop from every GPU.
+Those costs point to an alternative: the GPU nodes already have NVMe disks attached. A p6-b300 node has 8 × 3.84 TB of local NVMe, about **30 TB**, that training barely touches. A cluster of 100 such nodes holds roughly **3 PB of flash**, with tens of GB/s of read bandwidth per node, already paid for, and sitting one network hop from every GPU.
 
 So put the cache there. A distributed cache that runs on the GPU nodes themselves has three properties no external system has:
 
@@ -500,11 +509,11 @@ The simplification comes from what the design chooses *not* to build. The cache 
 
 You don't have to build the engine from scratch. **[Curvine](https://github.com/CurvineIO/curvine)**, an open-source (Apache-2.0) distributed cache written in Rust [8], fits this design for three reasons:
 
-1. **Cache mode keeps blob storage authoritative**, with a 1:1 path mapping. An object is readable from S3 at the same path whether or not the cache is up. This ruled out JuiceFS, whose own chunk format makes the cache the source of truth.
+1. **Cache mode keeps blob storage authoritative**, with a 1:1 path mapping. An object is readable from S3 at the same path whether or not the cache is up. JuiceFS doesn't fit this requirement: its own chunk format makes the cache the source of truth.
 2. **Rust, no garbage collector.** That means predictable tail latency compared to JVM-based caches such as Alluxio.
 3. **A simple, familiar architecture**: a Raft-replicated master, NVMe-backed workers, and a client library.
 
-## Architecture
+## Architecture: masters, workers, and clients
 
 ```mermaid
 flowchart TB
@@ -522,7 +531,7 @@ flowchart TB
   W -.->|"fill: temp → rename → valid"| S3
 ```
 
-**Masters** (three replicas in a Raft group, on dedicated CPU nodes away from the GPUs) hold all metadata in RocksDB:
+**Masters** form the metadata service: three replicas in a Raft group, on dedicated CPU nodes away from the GPUs. They hold all metadata in RocksDB:
 
 - The **namespace**: inodes, and each file's list of blocks.
 - The **block location table**: which worker holds each block.
@@ -561,9 +570,7 @@ Losing the cache shows the same effect in reverse: when cached blocks disappear 
 
 # Optimizing the Cache Read Path
 
-A general-purpose cache gets you the first order of magnitude. The rest comes from fitting it to how training actually reads. A warm cache can still starve the GPUs. 
-The cache takes the north-south layers out of the path, but a read through it crosses a new chain of stages, and the [performance model](#the-slowest-resource-sets-the-ceiling) applies to each one: 
-the tightest stage sets the throughput, and every stage's latency must be paid for with concurrency.
+A general-purpose cache gets you the first order of magnitude. The rest comes from fitting it to how training actually reads, because a warm cache can still starve the GPUs. The cache takes the north-south layers out of the path, but a read through it crosses a new chain of stages, shown below. The [performance model](#the-slowest-resource-sets-the-ceiling) applies to each one: the tightest stage sets the throughput, and every stage's latency must be paid for with concurrency.
 
 ```mermaid
 sequenceDiagram
@@ -594,7 +601,7 @@ The NIC is three-quarters idle. Disk, CPU, and network all have headroom. The no
 
 **What happens.** Before reading, the client asks the metadata service which blocks make up the file and which worker holds each block.
 
-**The limit.** In a design with a central metadata service, this is one RPC per `open`, and the same service also handles control plane services like cache fills, block reports from workers, and eviction. Demand scales with the number of files, not bytes. A 1,024-GPU job reading 20 samples/s per GPU opens about 20,000 files/s if each sample is one file. If each sample is stored as 50 small chunk files, it opens about **1,000,000 files/s**. A restart is worse: every rank reopens everything in the same few seconds.
+**The limit.** In a design with a central metadata service, this is one RPC per `open`, and the same service also handles control-plane work such as cache fills, block reports from workers, and eviction. Demand scales with the number of files, not bytes. A 1,024-GPU job reading 20 samples/s per GPU opens about 20,000 files/s if each sample is one file. If each sample is stored as 50 small chunk files, it opens about **1,000,000 files/s**. A restart is worse: every rank reopens everything in the same few seconds.
 
 **What removes it:**
 
@@ -616,7 +623,7 @@ For an immutable training cache, static federation plus a client-side metadata c
 
 **What happens.** The metadata service decides which worker stores each block, and therefore which worker serves each read.
 
-**The limit.** Two effects. First, if a whole file lands on the worker that filled it, every reader of a popular file shares one worker's NIC and disks. Second, under a **global shuffle**, any sample is read by a random one of the $N$ nodes, so a block is on the reading node with probability $1/N$: 1% on a 100-node cluster. Putting the cache on the GPU nodes doesn't, by itself, make reads local.
+**The limit.** Two effects limit bandwidth. First, if a whole file lands on the worker that filled it, every reader of a popular file shares one worker's NIC and disks. Second, under a **global shuffle**, any sample is read by a random one of the $N$ nodes, so a block is on the reading node with probability $1/N$: 1% on a 100-node cluster. Putting the cache on the GPU nodes doesn't, by itself, make reads local.
 
 **What removes it:**
 
@@ -699,8 +706,6 @@ Each stage leaves a distinct signature. Check the symptom, then the metric that 
 | DataLoader cores busy in `memcpy` or `memset` | Copies | CPU flame graph of a DataLoader process | Zero-copy hand-off |
 | S3 GETs at about twice the miss rate, `503 SlowDown` at job start | Misses | S3 request rate vs. cache miss rate | Single-flight read-through; pre-warm |
 
-
-
 # Putting It Together
 
 Every idea in this post comes from one model. A data-loading pipeline is a chain of stages that share physical resources: NIC, NVMe, CPU cores, memory bandwidth, PCIe. Three rules govern it:
@@ -709,7 +714,7 @@ Every idea in this post comes from one model. A data-loading pipeline is a chain
 2. **Latency must be paid for with concurrency.** By Little's law, a stage with latency $W$ needs $\lambda W$ requests in flight to sustain rate $\lambda$. Buffers absorb jitter, never a sustained deficit.
 3. **Synchronization turns the tail into the median.** With $N$ ranks, a step waits for the slowest one, so each rank must hold roughly its p99.999 for the cluster to hold its p99.
 
-Apply those rules layer by layer, from the GPU outward, and each layer has a characteristic bottleneck and a characteristic fix:
+Apply those rules layer by layer, from the GPU outward, and each layer turns out to have a characteristic bottleneck and a characteristic fix:
 
 | Layer | Typical bottleneck | What removes it |
 |---|---|---|
@@ -732,6 +737,7 @@ A data-loading system has room for many deeper optimizations than one post can c
 - **How far does a known access order go?** The sampler already determines every read of the epoch. Could that schedule replace the metadata service, the eviction policy, and the prefetcher with one plan computed at job start?
 
 # References
+
 1. PyTorch. `torch/utils/data/dataloader.py`. <https://github.com/pytorch/pytorch/blob/main/torch/utils/data/dataloader.py>
 2. J. D. C. Little. "A Proof for the Queuing Formula: $L = \lambda W$." *Operations Research*, 9(3):383–387, 1961.
 3. J. Dean and L. A. Barroso. "The Tail at Scale." *Communications of the ACM*, 56(2):74–80, 2013.
