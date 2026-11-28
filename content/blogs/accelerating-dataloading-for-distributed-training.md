@@ -10,6 +10,16 @@ TocOpen: true
 math: true
 ---
 
+You launch a multimodal training job on a cluster of B300 GPUs, and the profiler shows the GPUs sitting idle between steps, waiting for the next batch. Adding DataLoader workers helps a little, then stops helping. The data lives in S3, the NIC is mostly idle, and the GPUs still wait. **Why can't the input pipeline keep up with the GPUs, and what does it take to keep them fed?**
+
+By the end of this post, you'll be able to model any data-loading pipeline as a chain of shared resources, find the stage that sets its ceiling, and choose the fix that removes that bottleneck instead of moving it somewhere else. The path there follows the bytes from the GPU outward:
+
+1. **A performance model** for the whole pipeline: the slowest resource sets the ceiling, latency must be paid for with concurrency, and synchronization turns one rank's tail into the cluster's step time.
+2. **The on-host DataLoader:** how PyTorch's DataLoader works inside, and which knobs raise concurrency and absorb jitter.
+3. **Blob storage:** why a GPU node can't read S3 anywhere near its NIC's line rate, and why the fix is to remove the layers between storage and GPU rather than work around them.
+4. **Where the data should live:** specialized parallel file systems compared with a distributed cache on the GPU nodes' own NVMe.
+5. **The cache read path:** each stage of a read through the cache, what limits it, and what removes the limit.
+
 # Introduction
 
 Large models are trained on clusters of GPUs, and the most common way to scale up training is **data parallelism**: every *rank* holds a replica of the model and consumes its own unique slice of each global batch. A rank is one GPU, or a group of GPUs when the model itself is also split with tensor or pipeline parallelism. Every training step on every rank runs the same loop:
@@ -80,8 +90,6 @@ flowchart LR
 While the GPU is busy with step $k$, the training loop has already queued its work, and the workers are reading and preparing batches $k+1, k+2, \dots$. The GPU stalls only when the training loop asks for a batch and the prefetch queue is empty. Prefetching hides short hiccups but not a sustained deficit: in steady state the dataloader must *produce* batches at least as fast as the GPUs *consume* them.
 
 Producing a batch is more than a function call. Behind the dataloader sits a data-movement pipeline that moves raw bytes from blob storage (such as S3) over the network, through caches in RAM or NVMe, through CPU decode and augmentation, into pinned host memory, and finally across PCIe into GPU HBM. Each hop has its own bandwidth, latency, and contention, and the slowest one sets the ceiling.
-
-This post follows that pipeline outward from the GPU. It first builds a performance model for the whole pipeline, then tunes the on-host DataLoader, then examines why blob storage can't keep up, and finally designs a distributed cache on the GPU nodes' own NVMe that removes the bottlenecks in between.
 
 # Storage Hierarchies and Data Flow
 
