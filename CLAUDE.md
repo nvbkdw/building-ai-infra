@@ -27,7 +27,7 @@ Push to `main` triggers GitHub Actions (`.github/workflows/hugo.yaml`) which bui
 
 ## Architecture
 
-The design follows [lilianweng.github.io](https://lilianweng.github.io/) (Lil'Log): a single 720px reading column, header aligned to that column, a welcome card followed by bordered post cards on a tinted background, a labelled `Date | Estimated Reading Time | Author` meta line, and a collapsible table of contents. The palette is a warm "hearth" theme — dark firewood browns with an ember accent by default, a parchment light mode behind the toggle.
+The design follows [lilianweng.github.io](https://lilianweng.github.io/) (Lil'Log): a single 880px reading column (Lil'Log uses 720px; widened for code, tables, and diagrams), header aligned to that column, a welcome card followed by bordered post cards on a tinted background, a labelled `Date | Estimated Reading Time | Author` meta line, and a collapsible table of contents. The palette is a warm "hearth" theme — dark firewood browns with an ember accent by default, a parchment light mode behind the toggle.
 
 - **Theme**: PaperMod is vendored in `themes/PaperMod/` (checked in, not a submodule). **Do not edit theme files.** All customization lives in the project, layered on top of the theme through PaperMod's extension points:
   - `assets/css/extended/*.css` — concatenated after the theme's CSS, so plain redefinitions win. Files are numbered to control order: `00-palette.css` (all color/size variables for light + dark), `10-layout.css` (type, header, welcome card, post cards, footer, archive, tags), `20-post.css` (single-post typography, figures, tables, code, TOC, post footer), `30-projects.css` (project list, one card per row), `40-media.css` (responsive tweaks).
@@ -67,6 +67,6 @@ cover:                             # optional
 - Math: inline `$...$`, display `$$...$$` (KaTeX)
 - Code blocks: fenced with language specifier; copy buttons enabled
 - Figures: use `{{< figure src="..." caption="..." >}}` for auto-numbered "Figure N." captions; plain markdown images render centered without a caption
-- Diagrams: fenced ```` ```mermaid ```` blocks render client-side with Mermaid (flowchart, sequence, etc.); keep them narrow enough for the 720px column
+- Diagrams: fenced ```` ```mermaid ```` blocks render client-side with Mermaid (flowchart, sequence, etc.); keep them narrow enough for the 880px column
 - Tags: lowercase, hyphens for multi-word (e.g., `distributed-training`, `gpu-kernel`); used as SEO keywords only
 - Images: place in `static/` and reference as `/static/<file>`
