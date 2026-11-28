@@ -9,7 +9,7 @@ ShowToc: true
 TocOpen: true
 ---
 
-You just spent a week finding out why your training job's GPUs sit idle between steps. You found the cause, fixed it, and measured the result. Now you want to write it up, and the draft that comes out is titled *Optimizing Data Loading*, with sections called *Background*, *Implementation*, and *Results*.
+You just spent a week solving a complex technical problem, for example, why your training job's GPUs sit idle between steps. You found the cause, fixed it, and measured the result. Now you want to write it up, and the draft that comes out is titled *Optimizing Data Loading*, with sections called *Background*, *Implementation*, and *Results*.
 
 Every fact in that draft is correct, and almost nobody will finish reading it. The title could sit on a thousand posts. The background repeats what readers already know. The results section says "throughput improved significantly" without showing anything the reader can check.
 
