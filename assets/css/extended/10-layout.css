@@ -18,6 +18,11 @@ h1, h2, h3, h4 {
 }
 
 /* ---- header ---- */
+/* Full-bleed nav: logo pinned left, menu pinned right, edges padded by --gap. */
+.nav {
+    max-width: none;
+}
+
 .logo a {
     font-size: 20px;
     font-weight: 700;

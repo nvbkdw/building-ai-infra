@@ -8,7 +8,6 @@
    --------------------------------------------------------------------------- */
 :root {
     --main-width: 880px;
-    --nav-width: 880px;            /* header aligns with the reading column */
     --header-height: 64px;
     --footer-height: 64px;
     --radius: 8px;
