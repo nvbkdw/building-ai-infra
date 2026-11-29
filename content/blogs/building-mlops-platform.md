@@ -42,7 +42,7 @@ Three properties of that loop shape the platform:
 
 Uber's description of life before Michelangelo 2.0 is a good summary of what happens when no platform absorbs these properties: "Launching one ML project usually required constantly switching between such semi-isolated tools."
 
-## The pattern: four layers, each with one job
+## The pattern: four layers, each with one responsibility
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 14, "rankSpacing": 16, "padding": 8, "subGraphTitleMargin": {"top": 4, "bottom": 12}}}}%%
