@@ -168,9 +168,11 @@ The top layer is the interface between platform users — ML practitioners and r
 
 The CLI and UI both operate on the Layer 3 objects through the same API. Both are essential parts of daily ML development.
 
-## Industry survey: how six platforms apply the pattern
+## Industry survey: how six companies built their MLOps platforms
 
-The profiles below come from each company's own engineering write-up. They describe what each article documents, not everything the company runs; where an article doesn't describe a layer, I say so rather than guess.
+The four layers are an architecture pattern. To see how it holds up in practice, this section surveys the production MLOps platforms of six companies — Uber, Shopify, Instacart, Pinterest, Netflix, and Samsara. Each built its platform independently, for different workloads and at different scales, yet each converged on the same layered structure.
+
+Every profile follows the same arc: **where it started** (the system and pain points before the platform), **what they built** (the named components and the technology behind each), **how it maps onto the four layers**, and **what it achieved**. Read them for how each company built each layer, and where they invested custom engineering and where they reused off-the-shelf tools.
 
 ### Uber Michelangelo 2.0: the full four layers, with declarative ML objects
 
