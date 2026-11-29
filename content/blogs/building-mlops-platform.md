@@ -1,10 +1,10 @@
 ---
-title: "Four Layers of an MLOps Platform: One Pattern, Six Platforms"
+title: "The Four-Layer Architecture of an MLOps Platform"
 date: 2026-11-28
 tags: ["mlops", "platform", "kubernetes", "ray", "kueue"]
 author: "Ryan H."
-description: "A general four-layer architecture for MLOps platforms, and how Uber, Shopify, Instacart, Pinterest, Netflix, and Samsara apply it in practice."
-summary: "MLOps stacks used to be a pile of custom systems. They have converged on four layers: infrastructure, integration, ML domain abstraction, and developer experience. This post explains each layer and maps six industry platforms onto it."
+description: "A general four-layer architecture for MLOps platforms, illustrated with how Uber, Shopify, Instacart, Pinterest, Netflix, and Samsara apply it."
+summary: "MLOps stacks used to be a pile of custom systems. They have converged on four layers: infrastructure, integration, ML domain abstraction, and developer experience. This post explains each layer, using six industry platforms as examples."
 ---
 
 How do you build one MLOps platform that serves very different ML use cases: computer vision training on hundreds of millions of images, a ranking model retrained every day, a model served as an online microservice, a one-off research experiment?
