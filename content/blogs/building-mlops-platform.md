@@ -394,6 +394,17 @@ Samsara built its platform on Ray so that scientists could be "full-stack" ML de
 
 **What it achieved.** Experiments scale to "hundreds of millions of image inputs," and the Ray Serve migration gave "a ~50% reduction in total ML inferencing cost per year for the company." The roadmap fills in the missing layers: a model registry and lifecycle management (rollout, shadow deployment), continuous training with adversarial examples, request batching and hardware acceleration in Ray Serve, and canary and blue/green deployments.
 
+## Summary: six platforms on four layers
+
+| Company / platform | 1. Infrastructure | 2. Integration | 3. ML domain abstraction | 4. Developer experience |
+|---|---|---|---|---|
+| **Uber — Michelangelo 2.0** | Kubernetes with multi-cluster job federation, Ray, Spark, Triton, Palette feature store, 5K+ GPUs | Gallery registry, artifact and lineage tracking, pipelines with checkpoint/resume | Unified API (Project, Pipeline, PipelineRun, Model, Deployment, InferenceServer) with Kubernetes-operator-style controllers | MA Studio UI, Canvas monorepo (Bazel, Docker), PyML |
+| **Shopify — Merlin** | GKE, Ray, GPU workers, data lake, Pano feature store, Buildkite/Shipit | Airflow/Oozie, Datadog, Splunk, Comet ML | Merlin API; Projects, Workspaces (= ephemeral Ray clusters), and Services (MLServer/FastAPI, one per use case) | Merlin CLI, JupyterHub, Merlin monorepo |
+| **Instacart — Griffin 2.0** | EKS, Ray (RayCluster/RayJob via the ISC worker), CPU/GPU/SSD options, offline feature store | MLflow, Datadog, Ray dashboard, metadata/lineage layer, Airflow operators | MLTP REST API; Workflow Run, Model Store, Model Registry | Griffin UI, Python SDKs |
+| **Pinterest — Ray platform** | PinCompute (federated Kubernetes), Kubeflow PyTorchJob-based CRD, S3; KubeRay planned | Custom Airflow operator, MLflow, Goku/Statsboard metrics, S3 logs | FastAPI API server, Ray cluster and job controllers, MySQL state | CLI on dev servers, Jupyter, Ray cluster UI |
+| **Netflix** | Ray clusters on EC2 GPU/CPU pools (Spinnaker, S3 + FSx + EFS); Titus + Kueue batch admission with a custom router; Mako GPU provisioning | Metadata Service / Model Lifecycle Graph (Kafka, SNS/SQS, Datomic, Elasticsearch) over the orchestrator, registry, feature store, experimentation | Unified entity/domain/provider model (metadata); post-training recipes (SFT, DPO, RL, KD) | AIP Portal, post-training library + config recipes, monorepo, Ray Client notebooks |
+| **Samsara** | Ray (RayDP Spark on Ray, Ray Tune), VMs for dev and KubeRay in prod, Ray Serve, data lake | Dagster, git-commit lineage tags | Owlster: YAML pipelines on Dagster | Shared codebase |
+
 ## What the survey says about where to spend engineering effort
 
 Lined up side by side, the six platforms show four patterns.
@@ -521,16 +532,5 @@ Use the symptom your users complain about to locate the missing layer:
 | The platform exists, but people bypass it with their own scripts | Layer 4 | One SDK in the shared repo, and a CLI and UI over the same API |
 
 Two conditions bound this rule. It assumes a shared compute fleet and more than one ML team; a single team on a few GPUs can skip Layer 3 entirely and live with a thin SDK over Layer 1. And it assumes you buy before you build: in the survey, the companies that wrote the most custom code at the bottom of the stack (Netflix's CMB, Uber's tuner) eventually replaced it with open source.
-
-## Summary: six platforms on four layers
-
-| Company / platform | 1. Infrastructure | 2. Integration | 3. ML domain abstraction | 4. Developer experience |
-|---|---|---|---|---|
-| **Uber — Michelangelo 2.0** | Kubernetes with multi-cluster job federation, Ray, Spark, Triton, Palette feature store, 5K+ GPUs | Gallery registry, artifact and lineage tracking, pipelines with checkpoint/resume | Unified API (Project, Pipeline, PipelineRun, Model, Deployment, InferenceServer) with Kubernetes-operator-style controllers | MA Studio UI, Canvas monorepo (Bazel, Docker), PyML |
-| **Shopify — Merlin** | GKE, Ray, GPU workers, data lake, Pano feature store, Buildkite/Shipit | Airflow/Oozie, Datadog, Splunk, Comet ML | Merlin API; Projects, Workspaces (= ephemeral Ray clusters), and Services (MLServer/FastAPI, one per use case) | Merlin CLI, JupyterHub, Merlin monorepo |
-| **Instacart — Griffin 2.0** | EKS, Ray (RayCluster/RayJob via the ISC worker), CPU/GPU/SSD options, offline feature store | MLflow, Datadog, Ray dashboard, metadata/lineage layer, Airflow operators | MLTP REST API; Workflow Run, Model Store, Model Registry | Griffin UI, Python SDKs |
-| **Pinterest — Ray platform** | PinCompute (federated Kubernetes), Kubeflow PyTorchJob-based CRD, S3; KubeRay planned | Custom Airflow operator, MLflow, Goku/Statsboard metrics, S3 logs | FastAPI API server, Ray cluster and job controllers, MySQL state | CLI on dev servers, Jupyter, Ray cluster UI |
-| **Netflix** | Ray clusters on EC2 GPU/CPU pools (Spinnaker, S3 + FSx + EFS); Titus + Kueue batch admission with a custom router; Mako GPU provisioning | Metadata Service / Model Lifecycle Graph (Kafka, SNS/SQS, Datomic, Elasticsearch) over the orchestrator, registry, feature store, experimentation | Unified entity/domain/provider model (metadata); post-training recipes (SFT, DPO, RL, KD) | AIP Portal, post-training library + config recipes, monorepo, Ray Client notebooks |
-| **Samsara** | Ray (RayDP Spark on Ray, Ray Tune), VMs for dev and KubeRay in prod, Ray Serve, data lake | Dagster, git-commit lineage tags | Owlster: YAML pipelines on Dagster | Shared codebase |
 
 The four-layer pattern is modular and composable: you can integrate off-the-shelf tools at the bottom, keep your own code where your ML domain is specific, and swap any layer without breaking the one above it.
