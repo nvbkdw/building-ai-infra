@@ -88,49 +88,7 @@ Figure 2 puts all of this together for FP32.
 
 Note the cost: 2 of the 256 exponent values (almost 1% of all encodings) go to special cases. At 32 bits nobody notices. At 8 bits, giving up a whole exponent value is expensive, and that is exactly where the FP8 formats break from IEEE.
 
-### Rounding: why floating-point arithmetic surprises you
-
-Before shrinking the format, it is worth seeing what rounding does to arithmetic, because every effect here gets worse as the mantissa gets shorter. The result of each operation has to be rounded back to a representable sample. IEEE 754 rounds to the nearest sample by default, and breaks ties toward the sample with an even (0) last mantissa bit.
-
-#### Swamping and non-associativity
-
-**Swamping** happens when you add two numbers of very different magnitudes and the sum rounds back to the larger one. To add, hardware shifts the smaller operand right until the exponents match, and the shifted-out bits fall below the last mantissa bit. With a tiny E5M2 format (2 mantissa bits):
-
-$$
-32 + 3.5 = 1.00_2 \times 2^5 + 1.11_2 \times 2^1 = 1.00_2 \times 2^5 + 0.000111_2 \times 2^5 = 1.000111_2 \times 2^5 \;\xrightarrow{\text{round}}\; 1.00_2 \times 2^5 = 32
-$$
-
-Because each intermediate sum is rounded, the order of additions changes the result. $(A + B) + C$ is not always equal to $A + (B + C)$. Take $32 + 3.5 + 4$ in E5M2:
-
-**Case 1: $(32 + 3.5) + 4 = 32$**
-- $32 + 3.5 = 1.000111_2 \times 2^5 \to 1.00_2 \times 2^5 = 32$ (as above)
-- $32 + 4 = 1.00_2 \times 2^5 + 0.001_2 \times 2^5 = 1.001_2 \times 2^5 \to 1.00_2 \times 2^5 = 32$ (a tie, rounded to even)
-
-**Case 2: $32 + (3.5 + 4) = 40$**
-- $3.5 + 4 = 0.111_2 \times 2^2 + 1.00_2 \times 2^2 = 1.111_2 \times 2^2 \to 1.00_2 \times 2^3 = 8$ (a tie, rounded to even)
-- $32 + 8 = 1.00_2 \times 2^5 + 0.01_2 \times 2^5 = 1.01_2 \times 2^5 = 40$
-
-The exact answer is 39.5. Adding the small numbers together first lets them survive. This is why long reductions (dot products, gradient sums) in low precision are done with a wider accumulator, and why tensor cores multiply FP16/BF16/FP8 inputs but accumulate in FP32.
-
-Many things can change the order of operations without you changing a line of code:
-- **Different hardware:** dot-product instructions of different sizes group the terms differently.
-- **Same hardware:** different compiler optimizations, atomics whose arrival order varies from run to run, or work-queue-based kernels that split a reduction differently depending on load.
-
-That is the usual reason the same model gives bitwise-different results on two GPUs, or on the same GPU twice.
-
-#### Fused multiply-add (FMA)
-
-An FMA computes $a \times b + c$ in a single instruction. It is defined by IEEE 754 and implemented by essentially all modern CPUs and GPUs. The product $a \times b$ is kept at full precision, with no rounding, before the addition, so the whole operation rounds once instead of twice. In most cases an FMA is more accurate than a separate FMUL followed by FADD.
-
-Rounding once can still surprise you. Kahan's classic example: $x \times x - y \times y$ may be nonzero even when $x = y$, if $x \times x$ needs more bits than the format has.
-- FMA implementation:
-  - `temp = y * y` — rounded
-  - `FMA(x, x, -temp)` — $x \times x$ is *not* rounded, so it doesn't cancel the rounded `temp`
-- FMUL + FADD implementation: both $x \times x$ and $y \times y$ are rounded the same way, so they cancel to exactly 0.
-
-How often the compiler fuses multiplies and adds into FMAs depends on its optimization settings, and compilers usually provide flags to control it (e.g. `-fmad=false` in `nvcc`).
-
-With the encoding and its rounding behavior in place, we can start removing bits.
+With the FP32 encoding in place, we can start removing bits.
 
 ## Shrinking the format: TF32, FP16, and BF16
 
@@ -165,7 +123,7 @@ The design has three consequences, and they are the reasons BF16 replaced FP16 a
 2. **Trivial conversion.** BF16 is exactly the top 16 bits of an FP32 number. Converting FP32 → BF16 means rounding off the low 16 mantissa bits; converting back means appending 16 zero bits. There is no exponent re-biasing and no overflow check.
 3. **Cheaper hardware.** Multiplier area grows roughly with the square of the mantissa width, so an 8-bit (7 + implied 1) multiplier is much smaller than FP16's 11-bit one.
 
-The price is precision. With $\varepsilon = 2^{-7} \approx 0.0078$, BF16 resolves only about 2–3 decimal digits, versus about 3.3 for FP16. Neural network training turned out to tolerate that far better than it tolerates overflow and underflow. This is also why master weights and optimizer states usually stay in FP32: a weight update much smaller than the weight would be swamped in BF16.
+The price is precision. With $\varepsilon = 2^{-7} \approx 0.0078$, BF16 resolves only about 2–3 decimal digits, versus about 3.3 for FP16. Neural network training turned out to tolerate that far better than it tolerates overflow and underflow. This is also why master weights and optimizer states usually stay in FP32: a weight update much smaller than the weight would be rounded away in BF16 (an effect called swamping, covered later).
 
 The lesson of BF16 is that, for deep learning, **range matters more than precision**. FP8 takes that lesson further.
 
@@ -198,6 +156,50 @@ Figure 5 shows how differently 4 bits can be spent.
 {{< figure src="/fp4-format.png" caption="Four ways to spend 4 bits. INT4 (top, for contrast) spaces its 16 values evenly; the FP4 formats trade that uniform spacing for range: E1M2 is nearly uniform, E2M1 (the element format of NVFP4 and MXFP4) covers 0 to 6, and E3M0 covers 0.25 to 16 with only powers of 2. None of the FP4 variants has inf or NaN. Source: [2]." >}}
 
 A note on naming: there is no "NVFP8". NVIDIA's 8-bit formats are the E4M3/E5M2 formats above and their block-scaled MXFP8 form; the NVIDIA-specific block-scaled format is NVFP4.
+
+## Rounding: why floating-point arithmetic surprises you
+
+Each step down from FP32 gave up mantissa bits: 23 in FP32, 10 in FP16 and TF32, 7 in BF16, 3 or 2 in FP8, and 1 in FP4. Fewer mantissa bits means coarser rounding, and rounding is where floating-point arithmetic stops behaving like real arithmetic. Every effect in this section gets worse as the mantissa gets shorter. The result of each operation has to be rounded back to a representable sample. IEEE 754 rounds to the nearest sample by default, and breaks ties toward the sample with an even (0) last mantissa bit.
+
+### Swamping and non-associativity
+
+**Swamping** happens when you add two numbers of very different magnitudes and the sum rounds back to the larger one. To add, hardware shifts the smaller operand right until the exponents match, and the shifted-out bits fall below the last mantissa bit. With only 2 mantissa bits, FP8 E5M2 makes the effect easy to see:
+
+$$
+32 + 3.5 = 1.00_2 \times 2^5 + 1.11_2 \times 2^1 = 1.00_2 \times 2^5 + 0.000111_2 \times 2^5 = 1.000111_2 \times 2^5 \;\xrightarrow{\text{round}}\; 1.00_2 \times 2^5 = 32
+$$
+
+Because each intermediate sum is rounded, the order of additions changes the result. $(A + B) + C$ is not always equal to $A + (B + C)$. Take $32 + 3.5 + 4$ in E5M2:
+
+**Case 1: $(32 + 3.5) + 4 = 32$**
+- $32 + 3.5 = 1.000111_2 \times 2^5 \to 1.00_2 \times 2^5 = 32$ (as above)
+- $32 + 4 = 1.00_2 \times 2^5 + 0.001_2 \times 2^5 = 1.001_2 \times 2^5 \to 1.00_2 \times 2^5 = 32$ (a tie, rounded to even)
+
+**Case 2: $32 + (3.5 + 4) = 40$**
+- $3.5 + 4 = 0.111_2 \times 2^2 + 1.00_2 \times 2^2 = 1.111_2 \times 2^2 \to 1.00_2 \times 2^3 = 8$ (a tie, rounded to even)
+- $32 + 8 = 1.00_2 \times 2^5 + 0.01_2 \times 2^5 = 1.01_2 \times 2^5 = 40$
+
+The exact answer is 39.5. Adding the small numbers together first lets them survive. This is why long reductions (dot products, gradient sums) in low precision are done with a wider accumulator, and why tensor cores multiply FP16/BF16/FP8 inputs but accumulate in FP32.
+
+Many things can change the order of operations without you changing a line of code:
+- **Different hardware:** dot-product instructions of different sizes group the terms differently.
+- **Same hardware:** different compiler optimizations, atomics whose arrival order varies from run to run, or work-queue-based kernels that split a reduction differently depending on load.
+
+That is the usual reason the same model gives bitwise-different results on two GPUs, or on the same GPU twice.
+
+### Fused multiply-add (FMA)
+
+An FMA computes $a \times b + c$ in a single instruction. It is defined by IEEE 754 and implemented by essentially all modern CPUs and GPUs. The product $a \times b$ is kept at full precision, with no rounding, before the addition, so the whole operation rounds once instead of twice. In most cases an FMA is more accurate than a separate FMUL followed by FADD.
+
+Rounding once can still surprise you. Kahan's classic example: $x \times x - y \times y$ may be nonzero even when $x = y$, if $x \times x$ needs more bits than the format has.
+- FMA implementation:
+  - `temp = y * y` — rounded
+  - `FMA(x, x, -temp)` — $x \times x$ is *not* rounded, so it doesn't cancel the rounded `temp`
+- FMUL + FADD implementation: both $x \times x$ and $y \times y$ are rounded the same way, so they cancel to exactly 0.
+
+How often the compiler fuses multiplies and adds into FMAs depends on its optimization settings, and compilers usually provide flags to control it (e.g. `-fmad=false` in `nvcc`).
+
+In FP32 these effects mostly hide in the last few bits. At 8 and 4 bits, with 1 to 3 mantissa bits left, they dominate, which is why the FP8 and FP4 recipes above always pair low-precision inputs with scale factors and FP32 accumulation.
 
 ## Putting it together: range versus precision
 
