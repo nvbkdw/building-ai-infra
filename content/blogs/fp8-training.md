@@ -14,7 +14,7 @@ An H100 multiplies FP8 matrices at twice its BF16 rate, and a B200 roughly doubl
 
 FP8 training matters to anyone who trains or fine-tunes models on Hopper or Blackwell GPUs. On those GPUs it is the main way to get a further 1.1–1.5× of end-to-end throughput, and the recipes keep changing: from per-tensor delayed scaling in 2022, to 128-element blocks in DeepSeek-V3, to hardware-native MXFP8 in 2025. Its failures are mostly silent. The loss drifts after 200 billion tokens, or an RL run collapses because the sampler and the learner round differently. To use FP8 well, you need a mental model of where the rounding error enters and which design choice controls each source of error.
 
-This guide builds that model in the order you need it. Each section starts with why the concept matters, explains it, and then gives a small PyTorch lab you can run on a laptop CPU, with the output it printed. Sections 2–8 cover the numerics of a single FP8 matrix multiply. Sections 9–13 widen the view to a whole Transformer, a long training run, a cluster, and reinforcement learning. Section 14 surveys the research from 2018 to 2026, organized by the problem each wave of work solved. Section 15 gives a reading plan, and Section 16 collects the rules from the whole guide with questions to check your understanding.
+This guide builds that mental model. Each section starts with why the concept matters, explains it, and then gives a small PyTorch lab you can run on a laptop CPU, with the output it printed. Sections 2–8 cover the numerics of a single FP8 matrix multiply. Sections 9–13 widen the view to a whole Transformer, a long training run, a cluster, and reinforcement learning. Section 14 surveys the research from 2018 to 2026, organized by the problem each wave of work solved. Section 15 gives a reading plan, and Section 16 collects the rules from the whole guide with questions to check your understanding.
 
 **Research snapshot: November 30, 2026.** "State of the art" below means the techniques and evidence public on that date. Speedups depend on the model, the shapes, the GPU, and the software version.
 
@@ -462,7 +462,7 @@ That second form is what DeepSeek-V3's kernels do in software on Hopper, and wha
 | Blockwise | $1\times128$ activation tiles, $128\times128$ weight blocks | FP32 | 0.25 bits per activation element | DeepSeek-V3; DeepGEMM; TE `Float8BlockScaling` (Hopper) |
 | MXFP8 | $1\times32$ blocks | E8M0 (power of 2) | 0.25 bits per element | OCP MX spec; native on Blackwell; TE `MXFP8BlockScaling` |
 
-Lab 6 builds a gradient-like tensor whose rows have magnitudes spread evenly over six orders of magnitude, $10^{-6}$ to 1. It multiplies the tensor by a weight, as the dgrad GEMM does, and compares five recipes per row:
+Lab 6 builds a gradient-like tensor whose rows have magnitudes spread evenly over six orders of magnitude, $10^{-6}$ to 1. It multiplies the tensor by a weight, as the `dgrad` GEMM does, and compares five recipes per row:
 
 ```python
 # lab6_granularity.py
@@ -526,24 +526,40 @@ A $128\times128$ weight block covers the same values whether you read $W$ or $W^
 
 ## 8. Keep the reductions wide: accumulation precision
 
-FP8 inputs are only half of a GEMM. The products are summed over $K$, which is 4,096–16,384 in a forward GEMM and the number of tokens in a wgrad GEMM. If the accumulator keeps too few bits, small addends are lost against a large running sum, which is called *swamping*.
+FP8 inputs are only half of a GEMM. The products are summed over $K$, which is 4,096–16,384 in a forward GEMM and the number of tokens in a wgrad GEMM. If the accumulator keeps too few bits, small addends are lost against a large running sum. This is called *swamping*.
+
+**How an addend gets swamped.** A floating-point accumulator holds the running sum $S$ as $p$ significant bits times one exponent, and that exponent is set by the current size of $S$. The last kept bit, one *unit in the last place* (ULP), is worth $2^{e-p+1}$ when $2^e \le \lvert S\rvert < 2^{e+1}$, so the spacing between representable sums grows as the sum grows. To add a smaller number $x$, the hardware shifts the significand of $x$ right until the two exponents match. Every bit that moves past the accumulator's last kept bit is dropped. Take $p = 14$, the width DeepSeek measured on Hopper (below). A running sum of 1024 then has an ULP of $2^{10-13} = 0.125$, and adding 0.1 changes nothing:
+
+```text
+S               = 1024 = 1.0000000000000             × 2^10   last kept bit: 2^-3 = 0.125
+x               = 0.1  = 1.1001100110011…            × 2^-4
+x, aligned to S        = 0.0000000000000|1100110011… × 2^10   shifted right 10 − (−4) = 14 places
+S + x, 14 bits         = 1.0000000000000             × 2^10   = 1024: all of x fell past the |
+```
+
+Adding 0.2 instead gives 1024.125, so 0.075 of it is lost. An FP32 accumulator ($p = 24$) has an ULP of $2^{-13} \approx 0.00012$ at the same sum, and returns 1024.09998.
+
+**Why it gets worse with $K$.** The addends of a GEMM are products, or the small groups of products that a tensor core sums at once, and they have similar sizes. When they also share a sign, as in Lab 7 below, the running sum after $n$ additions is about $n$ times larger than each new addend. The alignment shift is then about $\log_2 n$ places, and each addend keeps only about $p - \log_2 n$ of its significant bits. Lab 7's 16,384-element dot product is added in $n = 512$ chunks of 32. By the end, a 14-bit accumulator keeps about 5 bits of each addend, while FP32 would keep 15. Once $n$ approaches $2^p$, whole addends fall past the last kept bit, and the sum stops growing: a 14-bit accumulator that keeps adding 0.75 stalls at 8,192 after about 13,700 additions.
+
+**Why the error is biased.** DeepSeek reports that Hopper's tensor core *truncates* the bits that shift out, and truncation always rounds toward zero. Every addition that drops bits makes the sum smaller, so the losses add up instead of cancelling, and the relative error grows in proportion to $n$. Round-to-nearest rounds up about as often as down when the dropped bits are effectively random. Its errors partly cancel and grow only like $\sqrt{n}$. It does not prevent swamping, though: an addend smaller than half an ULP is dropped every time, and the same 0.75-per-step sum stalls at 16,384. The real fix is to stop the running sum from growing large relative to its addends.
 
 [DeepSeek-V3](https://arxiv.org/abs/2412.19437) measured exactly this on H800 GPUs. The FP8 tensor core aligns 32 products and keeps only "the highest 14 bits of each mantissa product", so accumulation is "limited to retaining around 14 bits". With $K = 4096$, the maximum relative error was "nearly 2%". Their fix is **promotion to CUDA cores**: every $N_C = 128$ elements (4 WGMMA instructions), the kernel copies the tensor core's partial sums into FP32 registers, multiplies them by that block's scales, and adds them to an FP32 accumulator. Two warpgroups take turns, so one does the promotion while the other keeps the tensor core busy. The promotion is also where the per-block scales of Section 7 get applied, so it costs almost nothing extra.
 
-Lab 7 models this with an accumulator that keeps 14 significant bits and truncates after every chunk of 32 products, roughly one tensor-core instruction's worth. It compares that against flushing the partial sum into an FP32 accumulator every 128 elements:
+Lab 7 models this with an accumulator that keeps 14 significant bits and rounds after every chunk of 32 products, roughly one tensor-core instruction's worth. It compares truncation with round-to-nearest, and both against flushing the truncated partial sum into an FP32 accumulator every 128 elements:
 
 ```python
 # lab7_accumulation.py
 import torch
 
 
-def keep_bits(x, bits):
-    """Truncate x to `bits` significand bits (round toward zero)."""
+def keep_bits(x, bits, rnd=torch.trunc):
+    """Keep `bits` significand bits of x. rnd=torch.trunc rounds toward zero;
+    rnd=torch.round rounds to nearest (ties to even)."""
     m, e = torch.frexp(x)                     # x = m * 2**e, 0.5 <= |m| < 1
-    return torch.ldexp(torch.trunc(m * 2**bits) / 2**bits, e)
+    return torch.ldexp(rnd(m * 2**bits) / 2**bits, e)
 
 
-def dot(a, b, acc_bits, chunk=32, promote_every=None):
+def dot(a, b, acc_bits, rnd=torch.trunc, chunk=32, promote_every=None):
     """Batched dot products. Each `chunk` of products is summed exactly, then
     added to an accumulator that keeps only `acc_bits` significand bits.
     With promote_every=N, the partial sum is flushed into an FP32 accumulator
@@ -552,32 +568,43 @@ def dot(a, b, acc_bits, chunk=32, promote_every=None):
     total = torch.zeros_like(acc)
     for k in range(0, a.shape[1], chunk):
         part = (a[:, k:k + chunk] * b[:, k:k + chunk]).sum(1)
-        acc = keep_bits(acc + part, acc_bits)
+        acc = keep_bits(acc + part, acc_bits, rnd)
         if promote_every and (k + chunk) % promote_every == 0:
             total, acc = (total + acc).float().double(), torch.zeros_like(acc)
     return total + acc
 
 
 torch.manual_seed(0)
-print("    K   max rel. error: 14-bit accumulator   + promote every 128")
+print("        max rel. error, 14-bit accumulator")
+print("    K       truncate   round to nearest   truncate + promote every 128")
 for K in (512, 4096, 16384):
     # FP8-valued inputs with a positive mean, as in a sum over many tokens
     a = (torch.rand(2048, K) + 0.1).to(torch.float8_e4m3fn).double()
     b = (torch.rand(2048, K) + 0.1).to(torch.float8_e4m3fn).double()
     exact = (a * b).sum(1)
-    errs = [((dot(a, b, acc_bits=14, promote_every=p) - exact).abs() / exact).max().item()
-            for p in (None, 128)]
-    print(f"{K:5d} {errs[0]:37.3%} {errs[1]:22.3%}")
+    runs = [dot(a, b, 14), dot(a, b, 14, rnd=torch.round), dot(a, b, 14, promote_every=128)]
+    errs = [((r - exact).abs() / exact).max().item() for r in runs]
+    print(f"{K:5d} {errs[0]:14.3%} {errs[1]:18.3%} {errs[2]:30.3%}")
+below = [(r < exact).double().mean().item() for r in runs[:2]]
+print(f"Sums below the exact value at K={K}: {below[0]:.0%} truncated, {below[1]:.0%} rounded")
 ```
 
 ```text
-    K   max rel. error: 14-bit accumulator   + promote every 128
-  512                                0.057%                 0.015%
- 4096                                0.345%                 0.012%
-16384                                1.272%                 0.011%
+        max rel. error, 14-bit accumulator
+    K       truncate   round to nearest   truncate + promote every 128
+  512         0.057%             0.027%                         0.015%
+ 4096         0.345%             0.055%                         0.012%
+16384         1.272%             0.120%                         0.011%
+Sums below the exact value at K=16384: 100% truncated, 49% rounded
 ```
 
-This is a model, not Hopper's real datapath, and its absolute numbers are smaller than DeepSeek's hardware measurement. The trend is the lesson. Without promotion, the error grows roughly linearly with $K$, and it is *biased*: truncation always shrinks the sum. With promotion, the error stays flat at any $K$, because no partial sum ever grows large enough to swamp its addends. The same idea appears in Wang et al.'s 2018 [chunk-based accumulation](https://arxiv.org/abs/1812.08011), which cut the error bound from $O(N)$ to $O(N/CL + CL)$ with chunks of $CL = 64$.
+This is a model, not Hopper's real datapath, and its absolute numbers are smaller than DeepSeek's hardware measurement. The trends are the lesson:
+
+- **Truncation is biased.** Its error grows roughly linearly with $K$, and every one of the 2,048 sums comes out low.
+- **Round-to-nearest is unbiased but still swamps.** It cuts the error by about 10× at $K = 16{,}384$ and splits the sums evenly around the exact value. Its error still grows with $K$, roughly like $\sqrt{K}$.
+- **Promotion fixes it, even with truncation.** The error stays flat at any $K$, because no partial sum ever grows large enough to swamp its addends.
+
+The same idea appears in Wang et al.'s 2018 [chunk-based accumulation](https://arxiv.org/abs/1812.08011), which cut the error bound from $O(N)$ to $O(N/CL + CL)$ with chunks of $CL = 64$.
 
 In the libraries, `torch._scaled_mm(..., use_fast_accum=True)` selects Hopper's faster, lower-precision accumulation. torchao uses it only for the forward GEMM and keeps the two backward GEMMs on the precise path. [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), DeepSeek's open-source library, implements the promotion scheme on Hopper. On Blackwell, the block-scaled `tcgen05.mma` instructions compute $D = C + (A\cdot SF_A)(B\cdot SF_B)$ with the MX scales applied inside the tensor core, which removes the software scaling loop. The DeepSeek-V3 report also asked hardware vendors for wider FP8 accumulation, so check what your kernel's accumulation path is rather than assuming it.
 
