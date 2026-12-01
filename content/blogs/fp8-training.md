@@ -1,6 +1,6 @@
 ---
 title: "FP8 Training for LLMs: A Step-by-Step Study Guide and Survey"
-date: 2026-11-30
+date: 2026-12-01
 tags: ["fp8", "low-precision-training", "mixed-precision", "llm-training", "numerics", "transformer-engine"]
 author: "Ryan H."
 description: "How FP8 training works, one concept at a time: scaling, the three GEMMs of a linear layer, delayed versus current scaling, rowwise, blockwise and MXFP8 granularity, accumulation precision, which Transformer ops to quantize, long-run stability, memory and communication, and RL. Includes runnable PyTorch labs and a survey of FP8 training research from 2018 to 2026."
