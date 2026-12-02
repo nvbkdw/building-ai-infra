@@ -9,7 +9,7 @@ I've worked at both ends of the scale. At **AWS**, I built Amazon Transcribe, a 
 
 ## Current Role
 
-**Tech Lead, AI Infrastructure** at Noetik - a biotech AI research startup.
+**Tech Lead, AI Infrastructure** at Noetik — a biotech AI research startup.
 
 * **Built the ML platform from zero.** Designed and built the company's central ML platform — the foundation for both its AI research and applied AI work.
 * **Raised GPU utilization 4-10×** by leading the optimization effort across the training and inference stack.
