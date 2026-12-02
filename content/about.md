@@ -3,17 +3,26 @@ title: "About"
 hidemeta: true
 ---
 
-I am a Software Engineer specializing in AI infrastructure with 10+ years of industry experience spanning large-scale distributed systems at AWS, full-stack MLOps platforms at Uber, and hands-on startup experience building ML infrastructure from the ground up.
+I'm an AI infrastructure engineer and tech lead with 10+ years of industry experience. I build the systems that train and serve models — large-scale distributed systems, end-to-end MLOps platforms, and high-performance GPU training and inference.
+
+I've worked at both ends of the scale. At **AWS**, I built Amazon Transcribe, a real-time speech recognition cloud service, from scratch; at **Uber**, I built the core control plane for Michelangelo, its company-wide ML platform; and as a startup tech lead, I created the entire ML stack to accelerate AI research.
 
 ## Current Role
 
-Tech Lead specializing in multimodal AI infrastructure at a biotech AI research startup. Built the company’s unified ML platform from the ground up, establishing the foundation for AI research and production applications across notebooks, distributed training, large-scale batch inference, real-time inference, and agentic workflows.
-* Build data loading pipeline with distributed cache to accelerate multimodal data loading.
-* Build distributed training framework in PyTorch with model (FSDP/context) parallelism.
-* Build large-scale distributed inference system deployed across multiple cloud providers.
-* Optimize inference engine with KV cache store, SGLang, dynamic batching, and quantization.
-* Develop custom CuTeDSL/CUTLASS kernel libraries for both training and inference workloads.
-* Build agentic workflows to automate daily engineering and operation tasks.
+**Tech Lead, AI Infrastructure** at a biotech AI research startup.
+
+* **Built the ML platform from zero.** Designed and built the company's central ML platform — the foundation for both its AI research and applied AI work.
+* **Raised GPU utilization 4-10×** by leading the optimization effort across the training and inference stack.
+
+Across the stack:
+
+* **Platform** — a unified MLOps platform covering data processing, training, evaluation, serving, observability, and developer tooling.
+* **Data loading** — a distributed cache that speeds up data pipelines for multimodal model training.
+* **Distributed training** — a training framework on PyTorch FSDP2 with FP8 training and context parallelism.
+* **Inference serving** — a large-scale inference service running on a heterogeneous GPU fleet across multiple clouds.
+* **Inference engine** — SGLang tuned with dynamic batching, a KV cache store, and quantization.
+* **Kernels** — custom CuTe DSL and CUTLASS kernels that accelerate both training and inference.
+* **Agentic tooling** — agent workflows that automate optimization of the ML infrastructure stack.
 
 ## Previous Experience
 
