@@ -1,5 +1,5 @@
 ---
-title: "FP8 Training for LLMs: A Step-by-Step Guide and Research Survey"
+title: "FP8 Training for LLMs: A Practical Guide and Research Survey"
 date: 2026-12-01
 tags: ["fp8", "low-precision-training", "mixed-precision", "llm-training", "numerics", "transformer-engine"]
 author: "Ryan H."
