@@ -1,6 +1,6 @@
 ---
 title: "Quantization"
-date: 2025-11-24
+date: 2026-12-04
 tags: ["quantization", "deep learning"]
 author: "Ryan H."
 description: "This blog post covers the quantization in deep learning."
@@ -54,7 +54,6 @@ Quantization Design Space:
 ### K-Mean Quantization
 Quantization by clustering: Use k-means to find the best set of centroids for the given tensor. 
 As a result, a tensor is compressed into low-bits index and a cookbook. 
-
 
 
 ![K-Mean Quantization](/static/k-mean-quantization.png)
@@ -181,6 +180,7 @@ $$
 
 Use both weights is stored in integer format, and computation is performed in integer domain.
 
+
 ## Post-Training Quantization
 
 ### Granularity
@@ -218,6 +218,15 @@ Error comes from rounding the original values to the nearest precision. The intu
 
 ### Rounding
 Rounding to nearest integer is a simple and effective rounding method, but not always the optimal rounding method.
+
+
+# TODO: practical guide for quantization in production systems
+What kind of model, layers can be quantized?
+How to decide what scheme of quantization to use?
+How to probe quantization errors? and understand its implication on the whole model for inference or training?
+How to validate accuracy after quantization? how to evaluate and qualify a quantized model for production deployment?
+How to build repeated pipeline for model quantization?
+
 
 #### GPTQ
 https://arxiv.org/abs/2210.17323
