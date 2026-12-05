@@ -5,7 +5,7 @@ hidemeta: true
 
 I'm an AI infrastructure engineer and tech lead with 10+ years of industry experience. I build the systems that train and serve models — large-scale distributed systems, end-to-end MLOps platforms, and high-performance GPU training and inference.
 
-I've worked at both ends of the scale. At **AWS**, I built Amazon Transcribe, a real-time speech recognition cloud service, from scratch; at **Uber**, I built the core control plane for Michelangelo, its company-wide ML platform; and as a startup tech lead, I created the entire ML stack to accelerate AI research.
+I've worked at both ends of the scale. At **AWS**, I built Amazon Transcribe, a real-time speech recognition cloud service, from scratch; at **Uber**, I built the core control plane for Michelangelo, its company-wide ML platform; and At Noetik, I built distributed training and batch inference infrastructure for multimodal research using PyTorch, Ray, and Kubernetes. My work focuses on keeping GPUs fed, improving training throughput, and making experiments easier for researchers to run.
 
 ## Current Role
 
