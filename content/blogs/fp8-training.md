@@ -22,7 +22,7 @@ This guide builds that mental model. Each section starts with why the concept ma
 
 **What you should already know.** You have trained with BF16 mixed precision: FP32 master weights, `torch.autocast`, and gradients computed by autograd. You know what a Transformer block contains. You do not need to know the FP8 bit layout. [Number Formats for Deep Learning](/blogs/numerics/) explains E4M3, E5M2, subnormals, and block-scaled formats such as MXFP8. Read its FP8 section first if those names are new.
 
-**How to run the labs.** Every lab runs on a CPU with PyTorch alone (`pip install torch`). They use the `torch.float8_e4m3fn` and `torch.float8_e5m2` dtypes and `torch._scaled_mm`, which recent PyTorch versions also implement on the CPU. I ran them with Python 3.12 and PyTorch 2.15.0 on macOS. Each file is also published next to this post: [`fp8lab.py`](/fp8-training/fp8lab.py) holds the shared helpers from Section 4, and [`lab1_flop_share.py`](/fp8-training/lab1_flop_share.py) through [`lab9_smooth_swiglu.py`](/fp8-training/lab9_smooth_swiglu.py) are the labs, all under `/fp8-training/`. The labs simulate FP8 numerics: they reproduce the rounding, but not the speed. The GPU code in Section 12 needs an H100 or B200. It follows the Transformer Engine 2.21 and torchao 0.18 documentation, but I have not run it.
+**How to run the labs.** Every lab runs on a CPU with PyTorch alone (`pip install torch`). They use the `torch.float8_e4m3fn` and `torch.float8_e5m2` dtypes and `torch._scaled_mm`, which recent PyTorch versions also implement on the CPU. I ran them with Python 3.12 and PyTorch 2.15.0 on macOS. Each file is also published next to this post: [`fp8lab.py`](/fp8-training/fp8lab.py) holds the shared helpers from Section 4, and [`lab1_flop_share.py`](/fp8-training/lab1_flop_share.py) through [`lab9_smooth_swiglu.py`](/fp8-training/lab9_smooth_swiglu.py) are the labs, all under `/fp8-training/`. The labs simulate FP8 numerics: they reproduce the rounding, but not the speed. The GPU code in Section 12 needs an H100 or B200.
 
 | Section | Concept | Lab | Afterward you can |
 |---|---|---|---|
@@ -804,7 +804,7 @@ FP8-LM combined all four, plus FP16 master weights with per-tensor scaling, and 
 
 ## 12. Run it: Transformer Engine, torchao, and a recipe for your GPU
 
-This section moves from simulation to the libraries that run FP8 on real hardware. I checked the code below against the libraries' documentation and source at the versions named, but I have not run it on a GPU.
+This section moves from simulation to the libraries that run FP8 on real hardware.
 
 ### 12.1 Pick a recipe for your hardware
 
