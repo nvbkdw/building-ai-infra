@@ -1,6 +1,6 @@
 ---
 title: "PyTorch Internals: What Happens When You Run F.silu(g) * v"
-date: 2026-12-03
+date: 2025-12-03
 tags: ["pytorch", "pytorch-internals", "autograd", "torch-compile", "inductor", "custom-ops", "triton"]
 author: "Ryan H."
 description: "Follow one SwiGLU activation through PyTorch 2.15: strided tensors and the dispatcher, the autograd graph and engine, every kind of backward hook, how Dynamo, AOTAutograd and Inductor turn a training step into fused kernels, and five ways to add your own operation that works in eager and compiled training. Includes CPU, C++ and Triton GPU labs."
