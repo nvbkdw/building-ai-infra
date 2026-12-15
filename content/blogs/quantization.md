@@ -1,6 +1,6 @@
 ---
 title: "Quantization"
-date: 2026-12-04
+date: 2025-12-04
 tags: ["quantization", "deep learning"]
 author: "Ryan H."
 description: "This blog post covers the quantization in deep learning."
