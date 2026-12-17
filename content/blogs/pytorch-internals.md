@@ -1,5 +1,5 @@
 ---
-title: "PyTorch Internals: What Happens When You Run F.silu(g) * v"
+title: "PyTorch Operator Fusion - What Happens When You Run F.silu(g) * v"
 date: 2025-12-03
 tags: ["pytorch", "pytorch-internals", "autograd", "torch-compile", "inductor", "custom-ops", "triton"]
 author: "Ryan H."
@@ -30,7 +30,7 @@ Every claim comes with a lab command and the output it printed on PyTorch 2.15. 
 
 **What you should already know.** You have trained a model in PyTorch. You have written an `nn.Module`, called `loss.backward()`, and tried `torch.compile`. You know the chain rule. You don't need to read C++: the source links are there for when you want to verify a claim or set a breakpoint.
 
-**Versions.** Everything was run on **PyTorch 2.15.0**, released October 28, 2026, with Python 3.13 and NumPy 2.5. The CPU lab ran on macOS arm64 with Apple clang and on Linux arm64 (Docker `python:3.13`, g++ 14.2). The GPU lab ran on an NVIDIA GB10 (DGX Spark) with the CUDA 13.2 wheel and Triton 3.9. Source links are pinned to the `v2.15.0` tag. Operator names, generated node names, and kernel names can change between releases. The mechanisms in this guide have been stable since PyTorch 2.0.
+**Versions.** Everything was run on **PyTorch 2.15.0**. Operator names, generated node names, and kernel names can change between releases. The mechanisms in this guide have been stable since PyTorch 2.0.
 
 **The labs.** Three scripts in [`/pytorch-internals/`](/pytorch-internals/README.md) produce every output in this post:
 
@@ -49,7 +49,7 @@ python triton_lab.py check                   # needs an NVIDIA GPU; imports lab.
 |---|---|---|---|
 | 2 | Storage, strides, views, version counters | `lab.py tensor` | Predict which writes are visible through which views |
 | 3 | The dispatcher and its keys | `lab.py dispatch` | Say what `__torch_function__` and `__torch_dispatch__` will see |
-| 4 | The autograd graph and engine | `lab.py graphs`, `lab.py saved` | Explain where a gradient is summed, and when a saved tensor is checked |
+| 4 | The autograd graph and engine | `lab.py graphs`, `lab.py trace`, `lab.py saved` | Explain where a gradient is summed, and when a saved tensor is checked |
 | 5 | Hooks | `lab.py hooks`, `lab.py saved` | Pick the hook for an event and predict its value |
 | 6 | Dynamo, AOTAutograd, Inductor | `lab.py compile`, `triton_lab.py code`, `triton_lab.py kernels` | Read what the forward saves and what got fused |
 | 7 | Graph breaks, guards, recompiles | `lab.py breaks` | Tell a graph break from a recompile in the logs |
@@ -167,7 +167,41 @@ Every backward hook, every "modified by an inplace operation" error, and every t
 
 ### 4.1 The forward records nodes and edges
 
-In grad mode, when a differentiable operator receives an input that requires a gradient, its autograd kernel does three things around the redispatch that computes the values. It creates a backward **node**, such as `SiluBackward0`, generated from `derivatives.yaml`. It saves the tensors the derivative formula needs. And it sets the output's `grad_fn` to the new node. Each node points back to the nodes that produced its inputs through **edges**, which you can read as `next_functions`. An edge is a pair of a node and an input index. A leaf tensor that requires a gradient has `grad_fn is None`; its edge leads to an `AccumulateGrad` node that adds into `.grad`. [Autograd mechanics][autograd-notes] · [Autograd graph API][autograd-graph]
+The graph is recorded by the autograd kernel from Section 3.1. Codegen writes one for every operator with a `derivatives.yaml` entry. In grad mode, when any input requires a gradient, each of them runs the same three steps in the same order. [Autograd kernel codegen][src-codegen-order]
+
+1. **Before the computation**, it creates the backward **node**, such as `SiluBackward0`, the class codegen generates from `silu`'s `derivatives.yaml` entry. It points the node's **edges** at the nodes that produced each input. Then it saves the inputs the derivative formula reads, as `SavedVariable` fields inside the node. [SavedVariable][src-saved-ctor]
+2. **The computation**: it redispatches below autograd, and the CPU kernel computes the output. The autograd kernel never touches the values.
+3. **After the computation**, it sets the output's `grad_fn` to the new node. [set_history][src-set-history] If the formula reads the output, as `sigmoid`'s does, it saves the output now, because the output didn't exist before the kernel ran.
+
+Here is the forward of a SwiGLU training step, `loss = (F.silu(g) * v).sum()`, with `g` and `v` as leaves that require gradients:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Py as Python
+    participant AG as AutogradCPU kernel
+    participant CPU as CPU kernel
+    participant G as Autograd graph
+    Py->>AG: s = F.silu(g)
+    AG->>G: new SiluBackward0<br/>edge → AccumulateGrad(g)
+    AG->>G: save g in SiluBackward0
+    AG->>CPU: redispatch silu(g)
+    CPU-->>AG: s
+    AG->>G: s.grad_fn = SiluBackward0
+    AG-->>Py: s
+    Py->>AG: out = s * v
+    AG->>G: new MulBackward0<br/>edges → SiluBackward0, AccumulateGrad(v)
+    AG->>G: save v and s in MulBackward0
+    AG->>CPU: redispatch mul(s, v)
+    CPU-->>AG: out
+    AG->>G: out.grad_fn = MulBackward0
+    AG-->>Py: out
+    Py->>AG: loss = out.sum()
+    Note over AG,G: same steps, SumBackward0 saves only out's shape
+    AG-->>Py: loss
+```
+
+You can read `next_functions` to see the edges. Each edge is a pair of a node and an input index. A leaf has `grad_fn is None`, so the edge for `g` leads to an `AccumulateGrad` node, which adds into `g.grad`. The first operation that uses a leaf creates its `AccumulateGrad`. The leaf keeps only a weak reference to it, so every graph that uses `g` while that node is alive shares it. [grad_accumulator][src-grad-accumulator] · [Autograd mechanics][autograd-notes] · [Autograd graph API][autograd-graph]
 
 ```text
 $ python lab.py graphs
@@ -176,6 +210,24 @@ its next_functions: ['SiluBackward0', 'AccumulateGrad']
 SiluBackward0 next_functions: ['AccumulateGrad']
 gate.grad_fn: None | gate.is_leaf: True
 ```
+
+**The saved tensors are your activation memory, and they live inside the nodes.** `SiluBackward0` holds `g`; `MulBackward0` holds `v` and `s`. Once the multiply has run, the forward has no further use for `s`. It stays alive anyway, even when your code never names it, because `loss.grad_fn` owns `SumBackward0`, whose edge owns `MulBackward0`, which owns `s`. The whole graph and every activation in it stay alive as long as `loss` does, or until backward frees them (Section 4.3). The lab shows the order. It prints a line from a saved-tensor `pack` hook (Section 5.3) each time a node saves a tensor, from a `TorchDispatchMode` each time an operator reaches the kernel, and the output's `grad_fn` after each line of Python:
+
+```text
+$ python lab.py trace
+forward of s = F.silu(g); out = s * v; loss = out.sum()
+  pack: g
+  torch_dispatch: aten.silu.default
+  s.grad_fn: SiluBackward0
+  pack: v
+  pack: s
+  torch_dispatch: aten.mul.Tensor
+  out.grad_fn: MulBackward0
+  torch_dispatch: aten.sum.default
+  loss.grad_fn: SumBackward0
+```
+
+Each `pack` line comes before its operator's kernel line, as in steps 3–4 and 10–11 of the diagram. `SumBackward0` packs nothing.
 
 The forward rebuilds this graph on every call. A Python `if` that takes a different branch next step simply records a different graph, which is why eager PyTorch never needs to know about your control flow.
 
@@ -202,9 +254,70 @@ flowchart TD
 
 ### 4.3 The engine runs one GraphTask per backward call
 
-`backward()` and `grad()` both call `Engine::execute`, which creates a `GraphTask` for that call. [Engine::execute][src-engine-execute] The task walks the graph once from the roots to count how many edges feed each node. [compute_dependencies][src-engine-deps] When a tensor feeds two operators, both gradient contributions arrive at its producer, and the engine sums them in that node's input buffer. The node runs once, when its count reaches zero. [InputBuffer][src-input-buffer] · [evaluate_function][src-engine-evaluate]
+`loss.backward()` starts in Python, which creates the seed gradient `ones_like(loss)`. [_make_grads][src-make-grads] It then calls into C++, which releases the GIL and calls `Engine::execute`. `torch.autograd.grad()` takes the same path. [run_backward][src-run-backward] `Engine::execute` creates a `GraphTask` for that call. [Engine::execute][src-engine-execute] The task walks the graph once from the roots to count how many edges feed each node. [compute_dependencies][src-engine-deps] When a tensor feeds two operators, both gradient contributions arrive at its producer, and the engine sums them in that node's input buffer. The node runs once, when its count reaches zero. [InputBuffer][src-input-buffer] · [evaluate_function][src-engine-evaluate]
 
 Ready nodes wait in a priority queue ordered by reentrant depth and then by sequence number, so on one device the node created last runs first. `AccumulateGrad` nodes get the largest possible sequence number, so they run as soon as they are ready. [ReadyQueue ordering][src-engine-queue] · [AccumulateGrad][src-accumulate] Nodes for CPU tensors run on the thread that called `backward()`. Each GPU gets one long-lived worker thread that all backward calls share. [ready_queue][src-engine-threads] · [How computational graphs are executed][pfn-blog]
+
+From there the engine runs one loop until the task has no work left. It pops the highest-priority ready node and runs it. It releases the tensors that node saved. Then it adds each output gradient to the input buffer of the node at the end of that edge, and pushes that node once its count reaches zero. [thread_main][src-thread-main] · [evaluate_function][src-engine-evaluate] Here is that loop on the graph from Section 4.1, on a CPU:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Py as Python
+    participant E as Engine
+    participant Q as ReadyQueue
+    participant N as Node
+    Note over Py: seed = ones_like(loss)
+    Py->>E: run_backward, GIL released
+    Note over E: new GraphTask counts edges into each node<br/>MulBackward0, SiluBackward0, both AccumulateGrads: 1
+    E->>Q: push SumBackward0 with seed
+    Q-->>E: pop SumBackward0
+    E->>N: run SumBackward0: u = seed expanded
+    Note over E,N: run = tensor pre-hooks, pre-hooks, apply, post-hooks
+    E->>Q: MulBackward0 count 0: push
+    Q-->>E: pop MulBackward0
+    E->>N: run MulBackward0<br/>unpack v, s<br/>u·v for s, u·s for v
+    E->>N: release_variables: drop v, s
+    E->>Q: push SiluBackward0, AccumulateGrad(v)
+    Q-->>E: pop AccumulateGrad(v), largest sequence_nr
+    E->>N: run AccumulateGrad: v.grad = u·s
+    Q-->>E: pop SiluBackward0
+    E->>N: run SiluBackward0<br/>unpack g<br/>u·v·SiLU′(g) for g
+    E->>N: release_variables: drop g
+    E->>Q: push AccumulateGrad(g)
+    Q-->>E: pop AccumulateGrad(g)
+    E->>N: run AccumulateGrad: g.grad = u·v·SiLU′(g)
+    E-->>Py: return, no tasks left
+```
+
+The same lab run shows the backward. It adds a node pre-hook that prints each node as it starts and an `unpack` hook that prints each saved tensor as a node reads it. It hides `aten.detach` calls, which here only rewrap tensors without computing anything:
+
+```text
+$ python lab.py trace
+backward of loss.backward()
+  torch_dispatch: aten.ones_like.default
+  run: SumBackward0
+  torch_dispatch: aten.expand.default
+  run: MulBackward0
+  unpack: v
+  unpack: s
+  torch_dispatch: aten.mul.Tensor
+  torch_dispatch: aten.mul.Tensor
+  run: AccumulateGrad(v)
+  run: SiluBackward0
+  unpack: g
+  torch_dispatch: aten.silu_backward.default
+  run: AccumulateGrad(g)
+after backward
+  MulBackward0._saved_self: RuntimeError: Trying to backward through the graph a second time
+  every node ran on the calling thread: True
+```
+
+Three things in this output follow from the loop:
+
+- **The queue, not the graph, decides the order.** `SiluBackward0` and `AccumulateGrad(v)` became ready together at step 9, and `AccumulateGrad(v)` ran first. So `v.grad` was final before the engine started on `g`'s gradient. That is when a post-accumulate hook (Section 5.1) can step `v`'s optimizer while the backward continues.
+- **A node reads its saved tensors only when it runs, and gives them up as soon as it returns** (steps 7–8 and 13–14). Activation memory shrinks as the backward walks the graph. Reading a saved tensor afterwards raises the same error a second backward would.
+- **Everything ran on the thread that called `backward()`**, because every tensor is on the CPU. With CUDA tensors, the nodes would run on that GPU's worker thread instead.
 
 Three arguments change the walk:
 
@@ -890,7 +1003,14 @@ The guide reduces to ten rules. They hold for PyTorch 2.15 and, in substance, fo
 [src-silu-cpu]: https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/native/cpu/Activation.cpp#L1132-L1162
 [src-silu-cuda]: https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/native/cuda/ActivationSiluKernel.cu#L23-L36
 [src-silu-derivative]: https://github.com/pytorch/pytorch/blob/v2.15.0/tools/autograd/derivatives.yaml#L2138-L2140
+[src-codegen-order]: https://github.com/pytorch/pytorch/blob/v2.15.0/tools/autograd/gen_variable_type.py#L2272-L2301
+[src-saved-ctor]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/saved_variable.cpp#L15-L80
+[src-set-history]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/functions/utils.h#L67-L84
+[src-grad-accumulator]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/variable.cpp#L288-L314
+[src-make-grads]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/autograd/__init__.py#L231-L234
+[src-run-backward]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/python_engine.cpp#L357-L363
 [src-engine-execute]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp#L1428
+[src-thread-main]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp#L575-L668
 [src-engine-deps]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp#L1360
 [src-input-buffer]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/input_buffer.cpp#L350
 [src-engine-evaluate]: https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp#L1168

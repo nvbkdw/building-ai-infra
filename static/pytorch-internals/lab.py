@@ -5,6 +5,7 @@ Tested with PyTorch 2.15.0 and NumPy 2.5 on CPU (macOS arm64 and Linux). Run one
     python lab.py tensor      # strides, views, and the version counter views share
     python lab.py dispatch    # which operators reach the dispatcher, forward and backward
     python lab.py graphs      # the eager autograd graph and Dynamo's FX graph per implementation
+    python lab.py trace       # one training step's saves, operators, nodes and unpacks, in order
     python lab.py hooks       # every backward hook on one small graph, in firing order
     python lab.py saved       # saved-tensor hooks and the in-place error they protect against
     python lab.py compile     # AOTAutograd's forward/backward split and Inductor's kernels
@@ -17,11 +18,13 @@ import argparse
 import contextlib
 import re
 import sys
+import threading
 
 import numpy as np
 import torch
 from torch import Tensor
 from torch.nn import functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 # ---------------------------------------------------------------------------
 # Three implementations of the same operation
@@ -133,18 +136,25 @@ def tensor_demo():
 # ---------------------------------------------------------------------------
 
 
+class PrintOps(TorchDispatchMode):
+    """Print every ATen operator that reaches the Python dispatch key, below autograd, except those in `ignore`."""
+
+    def __init__(self, ignore=()):
+        super().__init__()
+        self.ignore = frozenset(ignore)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func not in self.ignore:
+            print("  torch_dispatch:", func)
+        return func(*args, **(kwargs or {}))
+
+
 def dispatch_demo():
     from torch.overrides import TorchFunctionMode
-    from torch.utils._python_dispatch import TorchDispatchMode
 
     class PrintFunctions(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
             print("  torch_function:", getattr(func, "__name__", func))
-            return func(*args, **(kwargs or {}))
-
-    class PrintOps(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            print("  torch_dispatch:", func)
             return func(*args, **(kwargs or {}))
 
     gate, value = (torch.randn(2, 3, requires_grad=True) for _ in range(2))
@@ -212,6 +222,78 @@ def graph_demo():
         torch._dynamo.reset()
         result = torch.compile(fn, backend=show_fx, fullgraph=True)(gate, value)
         torch.testing.assert_close(result, swiglu(gate, value))
+
+
+def trace_demo():
+    """Print the events of one training step in the order they happen: saves, operators, nodes, unpacks."""
+    gate, value = (torch.randn(2, 3, requires_grad=True) for _ in range(2))
+    names = {"g": gate, "v": value}  # grows as the forward creates tensors
+
+    def name_of(t):
+        return next((name for name, ref in names.items() if t is ref), "?")
+
+    # pack may return any object. Returning a name lets unpack say which tensor it restores.
+    saved = {}
+
+    def pack(t):
+        print("  pack:", name_of(t))
+        saved[name_of(t)] = t
+        return name_of(t)
+
+    def unpack(name):
+        print("  unpack:", name)
+        return saved[name]
+
+    print("forward of s = F.silu(g); out = s * v; loss = out.sum()")
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack), PrintOps():
+        s = F.silu(gate)
+        names["s"] = s
+        print("  s.grad_fn:", s.grad_fn.name())
+        out = s * value
+        print("  out.grad_fn:", out.grad_fn.name())
+        loss = out.sum()
+        print("  loss.grad_fn:", loss.grad_fn.name())
+
+    def label(node):
+        if type(node).__name__ == "AccumulateGrad":  # it holds the leaf it accumulates into
+            return f"AccumulateGrad({name_of(node.variable)})"
+        return type(node).__name__
+
+    caller, threads = threading.get_ident(), set()
+
+    def announce(node_label):
+        def prehook(grad_outputs):
+            threads.add(threading.get_ident())
+            print("  run:", node_label)
+
+        return prehook
+
+    nodes, stack = [], [loss.grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is not None and not any(node is seen for seen in nodes):
+            nodes.append(node)
+            stack.extend(next_node for next_node, _ in node.next_functions)
+    handles = [node.register_prehook(announce(label(node))) for node in nodes]
+    # Skip detach: AccumulateGrad detaches the gradient it stores, and while a dispatch mode is active,
+    # rewrapping an unpacked tensor (TensorImpl::shallow_copy_and_detach) also reports as aten.detach.
+    try:
+        print("backward of loss.backward()")
+        with PrintOps(ignore={torch.ops.aten.detach.default}):
+            loss.backward()
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    print("after backward")
+    try:
+        out.grad_fn._saved_self
+    except RuntimeError as error:
+        print("  MulBackward0._saved_self: RuntimeError:", str(error).split(" (or")[0])
+    print("  every node ran on the calling thread:", threads == {caller})
+    g, sig = gate.detach(), gate.detach().sigmoid()
+    torch.testing.assert_close(value.grad, F.silu(g))
+    torch.testing.assert_close(gate.grad, value.detach() * sig * (1 + g * (1 - sig)))
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +624,7 @@ def main():
         "tensor": tensor_demo,
         "dispatch": dispatch_demo,
         "graphs": graph_demo,
+        "trace": trace_demo,
         "hooks": hook_demo,
         "saved": saved_demo,
         "compile": compile_demo,

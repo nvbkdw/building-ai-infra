@@ -5,7 +5,7 @@ Each task prints the evidence for one section of the post.
 
 | File | Needs | Tasks |
 |---|---|---|
-| `lab.py` | Any CPU, PyTorch 2.15, NumPy, a C++ compiler for Inductor (`check --backend inductor`, `compile`) | `tensor`, `dispatch`, `graphs`, `hooks`, `saved`, `compile`, `breaks`, `mistakes`, `check --backend {eager,aot_eager,inductor}` |
+| `lab.py` | Any CPU, PyTorch 2.15, NumPy, a C++ compiler for Inductor (`check --backend inductor`, `compile`) | `tensor`, `dispatch`, `graphs`, `trace`, `hooks`, `saved`, `compile`, `breaks`, `mistakes`, `check --backend {eager,aot_eager,inductor}` |
 | `cpp_lab.py` | `lab.py`, a C++ compiler, `ninja` | `check`, `code` |
 | `triton_lab.py` | `lab.py`, an NVIDIA GPU, the CUDA wheel of PyTorch (ships Triton) | `check`, `code`, `kernels` |
 
